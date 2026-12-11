@@ -9,5 +9,6 @@ pub mod mix;
 pub mod nbt;
 pub mod plan;
 pub mod preview;
+pub mod repair;
 pub mod validate;
 pub mod world;

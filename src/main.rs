@@ -57,6 +57,9 @@ enum Cmd {
         model: String,
         #[arg(long, default_value_t = 16000)]
         max_tokens: u32,
+        /// Extra passes where compiler warnings (floating blocks, unsupported lanterns…) are fed back to Claude.
+        #[arg(long, default_value_t = 2)]
+        repair_rounds: usize,
         #[command(flatten)]
         o: OutOpts,
     },
@@ -67,8 +70,11 @@ enum Cmd {
 }
 
 fn finish(plan: Plan, o: &OutOpts) -> Result<()> {
+    finish_built(builder::build(plan, Limits { max_blocks: o.max_blocks, ..Limits::default() })?, o)
+}
+
+fn finish_built(built: builder::Built, o: &OutOpts) -> Result<()> {
     let t0 = Instant::now();
-    let built = builder::build(plan, Limits { max_blocks: o.max_blocks, ..Limits::default() })?;
     let files = builder::write_files(&built, &o.out, o.format.into(), o.data_version)?;
     print!("{}", builder::summary(&built));
     println!("compiled+exported in {:?}", t0.elapsed());
@@ -84,22 +90,27 @@ fn main() -> Result<()> {
             let text = std::fs::read_to_string(&plan).with_context(|| format!("reading {}", plan.display()))?;
             finish(Plan::from_text(&text)?, &o)
         }
-        Cmd::Generate { prompt, model, max_tokens, o } => {
+        Cmd::Generate { prompt, model, max_tokens, repair_rounds, o } => {
             let Ok(key) = std::env::var("ANTHROPIC_API_KEY") else {
                 bail!("set ANTHROPIC_API_KEY (or use `schemforge serve` as an MCP server, which needs no key)")
             };
-            let req = claude::Request { api_key: &key, model: &model, prompt: &prompt, max_blocks: o.max_blocks, max_tokens };
-            let mut n = 0usize;
-            let text = claude::generate(&req, |t| {
-                n += t.matches("\"type\"").count();
-                eprint!("\r  planning… {n} ops");
-                let _ = std::io::stderr().flush();
-            })?;
-            eprintln!();
-            let plan = Plan::from_text(&text)?;
+            let client = claude::Client { api_key: &key, model: &model, max_tokens };
+            let mut ask = |m: &schemforge::repair::Messages| {
+                let mut n = 0usize;
+                let r = client.complete(m, |t| {
+                    n += t.matches("\"type\"").count();
+                    eprint!("\r  planning… {n} ops");
+                    let _ = std::io::stderr().flush();
+                });
+                eprintln!();
+                r
+            };
+            let limits = Limits { max_blocks: o.max_blocks, ..Limits::default() };
+            let (built, text) =
+                schemforge::repair::run(&prompt, o.max_blocks, repair_rounds, limits, &mut ask, &mut |l| eprintln!("{l}"))?;
             std::fs::create_dir_all(&o.out)?;
-            std::fs::write(o.out.join(format!("{}.plan.json", builder::slug(&plan.name))), &text)?;
-            finish(plan, &o)
+            std::fs::write(o.out.join(format!("{}.plan.json", builder::slug(&built.plan.name))), &text)?;
+            finish_built(built, &o)
         }
         Cmd::Serve => schemforge::mcp::serve(),
         Cmd::Guide => {
