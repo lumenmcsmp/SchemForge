@@ -45,7 +45,7 @@ pub fn run(
         "user",
         format!("Build request: {prompt}\n{context}\nBlock budget: at most {max_blocks} blocks. Reply with the JSON plan only."),
     )];
-    let mut text = ask(&msgs)?;
+    let mut text = ask(&msgs)?; // a cancel here propagates: nothing to keep yet
     let mut best = builder::build(Plan::from_text(&text)?, limits)?;
     let mut best_text = text.clone();
     for round in 1..=rounds {
@@ -56,7 +56,14 @@ pub fn run(
         let fb = feedback(&best);
         msgs.push(("assistant", text.clone()));
         msgs.push(("user", fb));
-        text = ask(&msgs)?;
+        text = match ask(&msgs) {
+            Ok(t) => t,
+            Err(e) if crate::cancel::is_cancel(&e) => {
+                log("stopped; keeping the best build so far");
+                break;
+            }
+            Err(e) => return Err(e),
+        };
         // A malformed or empty repair must never replace a working build.
         match Plan::from_text(&text).and_then(|p| builder::build(p, limits)) {
             Ok(b) if score(&b) < score(&best) => {

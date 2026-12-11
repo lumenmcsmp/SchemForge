@@ -1,15 +1,21 @@
-//! Interactive demo REPL: type a prompt, get a build, see it rendered in the terminal.
+//! Interactive demo REPL: type a prompt, get a build, see it rendered in the terminal and (optionally) in
+//! a live 3D browser viewer. `/stop` or Ctrl+C kills the model mid-generation.
 
 use std::io::{BufRead, Write};
 use std::path::PathBuf;
-use std::time::Instant;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, RecvTimeoutError};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use anyhow::Result;
 
 use crate::backend::Backend;
 use crate::builder::{self, Built, Format};
+use crate::cancel;
 use crate::export::DEFAULT_DATA_VERSION;
 use crate::terrain::{Scan, Terrain};
+use crate::viewer::Viewer;
 use crate::world::Limits;
 
 pub struct Demo {
@@ -19,20 +25,33 @@ pub struct Demo {
     pub rounds: usize,
     pub max_blocks: usize,
     pub seed: u32,
+    pub view_port: u16,
+    pub open_view: bool,
 }
 
 const HELP: &str = "\
   <text>              build it (Claude designs → compile → validate → repair → export)
+  /stop               (while building) kill the model right now — Ctrl+C does the same
+  /view               open the live 3D viewer in your browser (updates after every build)
   /mode flat          flat ground
   /mode terrain       rolling hills + river (simulated scan; real scanning comes later)
   /seed <n>           re-roll the simulated terrain
   /map                show the terrain map the model sees
   /rounds <n>         repair rounds (0 = off)
+  /usage              tokens (and cost, when known) used this session
   /last               re-show the last build (materials + preview)
-  /help  /quit";
+  /quit               leave  (also: quit, exit, /q, Ctrl+D; Ctrl+C at the prompt)";
 
 fn cols() -> u32 {
     std::env::var("COLUMNS").ok().and_then(|c| c.parse().ok()).unwrap_or(100u32).clamp(40, 120)
+}
+
+fn is_stop(l: &str) -> bool {
+    matches!(l.trim().to_ascii_lowercase().as_str(), "/stop" | "stop" | "/cancel" | "cancel")
+}
+
+fn is_quit(l: &str) -> bool {
+    matches!(l.trim().to_ascii_lowercase().as_str(), "/quit" | "/exit" | "/q" | "quit" | "exit" | ":q")
 }
 
 fn show(b: &Built, files: &[PathBuf]) {
@@ -46,11 +65,12 @@ fn show(b: &Built, files: &[PathBuf]) {
 impl Demo {
     fn banner(&self) {
         println!("SchemForge demo  —  mode: {}  |  backend: {}  |  out: {}", self.terrain.label(), self.backend.describe(), self.out.display());
-        println!("Describe a build, or /help.");
+        println!("Describe a build.  /help for commands, /stop or Ctrl+C cancels the model, /quit leaves.");
     }
 
-    fn build(&mut self, prompt: &str) -> Result<Built> {
+    fn build(&mut self, prompt: &str, viewer: &Option<Viewer>) -> Result<Built> {
         let t0 = Instant::now();
+        let before = self.backend.usage;
         let limits = Limits { max_blocks: self.max_blocks, ..Limits::default() };
         let context = self.terrain.describe();
         let backend = &mut self.backend;
@@ -59,40 +79,112 @@ impl Demo {
             let mut n = 0usize;
             let r = backend.ask(m, |t| {
                 n += t.matches("\"type\"").count();
-                eprint!("\r  designing… {n} ops, {}s", start.elapsed().as_secs());
+                let ops = if n > 0 { format!(", {n} ops") } else { String::new() };
+                eprint!("\r  designing… {}s{ops}  (/stop to cancel)   ", start.elapsed().as_secs());
                 let _ = std::io::stderr().flush();
             });
-            eprintln!("\r  designed in {}s              ", start.elapsed().as_secs());
+            eprint!("\r{:60}\r", "");
             r
         };
-        let (built, text) =
-            crate::repair::run(prompt, &context, self.max_blocks, self.rounds, limits, &mut ask, &mut |l| println!("  {l}"))?;
+        let result = crate::repair::run(prompt, &context, self.max_blocks, self.rounds, limits, &mut ask, &mut |l| println!("  {l}"));
+        let used = self.backend.usage.since(before);
+        let (built, text) = match result {
+            Ok(r) => r,
+            Err(e) => {
+                if !used.is_empty() {
+                    println!("  usage before stop: {used}");
+                }
+                return Err(e);
+            }
+        };
         let files = builder::write_files(&built, &self.out, Format::Both, DEFAULT_DATA_VERSION)?;
         std::fs::write(self.out.join(format!("{}.plan.json", builder::slug(&built.plan.name))), text)?;
         show(&built, &files);
+        if let Some(v) = viewer {
+            v.set(&built.plan.name, &built.grid);
+        }
+        println!("  tokens: {used}");
         println!("  done in {:?}", t0.elapsed());
         Ok(built)
     }
 
+    fn start_viewer(&self, viewer: &mut Option<Viewer>, last: &Option<Built>) {
+        if viewer.is_none() {
+            match Viewer::start(self.view_port) {
+                Ok(v) => {
+                    if let Some(b) = last {
+                        v.set(&b.plan.name, &b.grid);
+                    }
+                    *viewer = Some(v);
+                }
+                Err(e) => return println!("viewer failed to start: {e:#}"),
+            }
+        }
+        let v = viewer.as_ref().unwrap();
+        println!("viewer: {}  (updates after every build)", v.url);
+        v.open_in_browser();
+    }
+
     pub fn run(mut self) -> Result<()> {
         self.banner();
+        let busy = Arc::new(AtomicBool::new(false));
+
+        // Ctrl+C: cancel the running model, or quit when idle.
+        let b = busy.clone();
+        let _ = ctrlc::set_handler(move || {
+            if b.load(Ordering::SeqCst) {
+                cancel::request();
+            } else {
+                println!();
+                std::process::exit(0);
+            }
+        });
+
+        // stdin reader: while a build runs, `/stop` cancels immediately; everything else queues for later.
+        let (tx, rx) = mpsc::channel::<String>();
+        let b = busy.clone();
+        std::thread::spawn(move || {
+            for line in std::io::stdin().lock().lines() {
+                let Ok(line) = line else { break };
+                if b.load(Ordering::SeqCst) && is_stop(&line) {
+                    cancel::request();
+                } else if tx.send(line).is_err() {
+                    break;
+                }
+            }
+        });
+
+        let mut viewer: Option<Viewer> = None;
         let mut last: Option<Built> = None;
-        let stdin = std::io::stdin();
-        loop {
+        if self.open_view {
+            self.start_viewer(&mut viewer, &last);
+        }
+        'repl: loop {
             print!("\n[{}] > ", self.terrain.label());
             std::io::stdout().flush()?;
-            let mut line = String::new();
-            if stdin.lock().read_line(&mut line)? == 0 {
-                break;
-            }
+            let line = loop {
+                match rx.recv_timeout(Duration::from_millis(500)) {
+                    Ok(l) => break l,
+                    Err(RecvTimeoutError::Timeout) => {}
+                    Err(RecvTimeoutError::Disconnected) => break 'repl,
+                }
+            };
             let line = line.trim();
             if line.is_empty() {
                 continue;
             }
+            if is_quit(line) {
+                break;
+            }
+            if is_stop(line) {
+                println!("nothing is running");
+                continue;
+            }
             let (cmd, arg) = line.split_once(' ').map_or((line, ""), |(c, a)| (c, a.trim()));
             match cmd {
-                "/quit" | "/exit" | "/q" => break,
                 "/help" | "/?" => println!("{HELP}"),
+                "/view" => self.start_viewer(&mut viewer, &last),
+                "/usage" => println!("session: {}", self.backend.usage),
                 "/mode" => match arg {
                     "flat" => self.terrain = Terrain::Flat,
                     "terrain" => self.terrain = Terrain::Scan(Scan::demo(self.seed)),
@@ -120,12 +212,24 @@ impl Demo {
                     None => println!("nothing built yet"),
                 },
                 c if c.starts_with('/') => println!("unknown command {c}, try /help"),
-                _ => match self.build(line) {
-                    Ok(b) => last = Some(b),
-                    Err(e) => println!("  failed: {e:#}"),
-                },
+                _ => {
+                    cancel::reset();
+                    busy.store(true, Ordering::SeqCst);
+                    let r = self.build(line, &viewer);
+                    busy.store(false, Ordering::SeqCst);
+                    match r {
+                        Ok(b) => last = Some(b),
+                        Err(e) if cancel::is_cancel(&e) => println!("  stopped — the model was killed, nothing was built."),
+                        Err(e) => println!("  failed: {e:#}"),
+                    }
+                    cancel::reset();
+                }
             }
+        }
+        if !self.backend.usage.is_empty() {
+            println!("session usage: {}", self.backend.usage);
         }
         Ok(())
     }
 }
+

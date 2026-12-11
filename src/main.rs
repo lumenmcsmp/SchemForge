@@ -4,7 +4,7 @@ use std::time::Instant;
 
 use anyhow::{bail, Context, Result};
 use clap::{Parser, Subcommand, ValueEnum};
-use schemforge::backend::{Attach, Backend};
+use schemforge::backend::{Attach, Backend, Kind};
 use schemforge::builder::{self, Format};
 use schemforge::terrain::{Scan, Terrain};
 use schemforge::claude;
@@ -76,18 +76,18 @@ impl SourceOpts {
     fn backend(&self) -> Result<Backend> {
         if self.api {
             let Ok(key) = std::env::var("ANTHROPIC_API_KEY") else { bail!("--api needs ANTHROPIC_API_KEY set") };
-            return Ok(Backend::Api(claude::Client {
+            return Ok(Backend::new(Kind::Api(claude::Client {
                 api_key: key,
                 model: self.model.clone().unwrap_or_else(|| claude::DEFAULT_MODEL.into()),
                 max_tokens: self.max_tokens,
-            }));
+            })));
         }
         let attach = match (&self.session, self.attach) {
             (Some(id), _) => Attach::Session(id.clone()),
             (None, true) => Attach::Latest,
             _ => Attach::No,
         };
-        Ok(Backend::ClaudeCode { model: self.model.clone(), attach, session: None })
+        Ok(Backend::new(Kind::ClaudeCode { model: self.model.clone(), attach, session: None }))
     }
 
     fn terrain(&self) -> Result<Terrain> {
@@ -109,6 +109,20 @@ enum Cmd {
         out: PathBuf,
         #[arg(long, default_value_t = 500_000)]
         max_blocks: usize,
+        /// Start the 3D viewer and open it in your browser right away (or use /view in the prompt).
+        #[arg(long)]
+        view: bool,
+        #[arg(long, default_value_t = 8765)]
+        port: u16,
+    },
+    /// Open a 3D viewer for a .schem, .litematic or plan .json file.
+    View {
+        file: PathBuf,
+        #[arg(long, default_value_t = 8765)]
+        port: u16,
+        /// Don't try to open a browser.
+        #[arg(long)]
+        no_open: bool,
     },
     /// Compile a JSON build plan into schematic files (+ preview PNG).
     Compile { plan: PathBuf, #[command(flatten)] o: OutOpts },
@@ -147,19 +161,22 @@ fn main() -> Result<()> {
             let text = std::fs::read_to_string(&plan).with_context(|| format!("reading {}", plan.display()))?;
             finish(Plan::from_text(&text)?, &o)
         }
-        Cmd::Demo { s, out, max_blocks } => schemforge::demo::Demo {
+        Cmd::Demo { s, out, max_blocks, view, port } => schemforge::demo::Demo {
             backend: s.backend()?,
             terrain: s.terrain()?,
             out,
             rounds: s.repair_rounds,
             max_blocks,
             seed: 1,
+            view_port: port,
+            open_view: view,
         }
         .run(),
         Cmd::Generate { prompt, s, o } => {
             let mut backend = s.backend()?;
             let terrain = s.terrain()?;
-            eprintln!("backend: {} | terrain: {}", backend.describe(), terrain.label());
+            eprintln!("backend: {} | terrain: {}  (Ctrl+C stops the model)", backend.describe(), terrain.label());
+            ctrlc::set_handler(schemforge::cancel::request)?;
             let mut ask = |m: &schemforge::repair::Messages| {
                 let mut n = 0usize;
                 let r = backend.ask(m, |t| {
@@ -171,12 +188,32 @@ fn main() -> Result<()> {
                 r
             };
             let limits = Limits { max_blocks: o.max_blocks, ..Limits::default() };
-            let (built, text) = schemforge::repair::run(
+            let res = schemforge::repair::run(
                 &prompt, &terrain.describe(), o.max_blocks, s.repair_rounds, limits, &mut ask, &mut |l| eprintln!("{l}"),
-            )?;
+            );
+            let (built, text) = match res {
+                Err(e) if schemforge::cancel::is_cancel(&e) => {
+                    eprintln!("stopped — the model was cancelled, nothing was built.");
+                    return Ok(());
+                }
+                other => other?,
+            };
+            eprintln!("usage: {}", backend.usage);
             std::fs::create_dir_all(&o.out)?;
             std::fs::write(o.out.join(format!("{}.plan.json", builder::slug(&built.plan.name))), &text)?;
             finish_built(built, &o)
+        }
+        Cmd::View { file, port, no_open } => {
+            let (name, grid) = schemforge::import::load(&file)?;
+            let v = schemforge::viewer::Viewer::start(port)?;
+            v.set(&name, &grid);
+            println!("{} — {}x{}x{}, {} blocks\nviewer: {}  (Ctrl+C to stop)", name, grid.size[0], grid.size[1], grid.size[2], grid.block_count(), v.url);
+            if !no_open {
+                v.open_in_browser();
+            }
+            loop {
+                std::thread::sleep(std::time::Duration::from_secs(3600));
+            }
         }
         Cmd::Serve => schemforge::mcp::serve(),
         Cmd::Guide => {

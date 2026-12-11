@@ -25,13 +25,23 @@ schemforge demo                       # fresh context per build
 schemforge demo --attach              # fork the latest Claude Code session in this dir (keeps its context)
 schemforge demo --session <id>        # ...or a specific one
 schemforge demo --api                 # Anthropic API instead (ANTHROPIC_API_KEY)
-#   in the prompt: /mode flat|terrain, /seed n, /map, /rounds n, /last, /help
+#   in the prompt: /stop (or Ctrl+C) kills the model mid-run, /view opens the 3D viewer, /usage shows tokens,
+#   /mode flat|terrain, /seed n, /map, /rounds n, /last, /quit, /help
 #   builds render in the terminal (truecolor half-blocks) and export .schem/.litematic/.png
 
-# 4. Compile a plan you already have
+# 4. 3D viewer for any .schem / .litematic / plan .json (self-contained WebGL, no assets)
+schemforge view build.litematic       # orbit/pan/zoom; `schemforge demo --view` pushes every new build to the tab live
+
+# 5. Compile a plan you already have
 schemforge compile examples/cottage.json -o out/
 ```
 Output: `<name>.schem`, `<name>.litematic`, `<name>.png`. Set `SCHEMFORGE_OUT` for the MCP default folder (default `~/schematics`).
+
+## Viewer
+Colour-only (no textures, so no Minecraft assets are needed) but shapes are approximated: stairs, slabs, fences/lanterns, carpets, plants, translucent glass. Unlike [schematicwebviewer](https://github.com/enginehub/schematicwebviewer) it does not render real textures or models.
+
+## Cancel & usage
+`/stop` or Ctrl+C during a build kills the `claude` subprocess (or drops the API stream), which stops the model; a cancelled repair round keeps the best build so far. Token usage is shown per build and per session (`/usage`); Claude Code runs also report cost. A cancelled Claude Code run reports no usage (it only reports at the end).
 
 ## Terrain modes
 `flat` (default) or `terrain`: a 21x21 heightmap + water mask around the anchor (`--terrain demo` for a simulated hills-and-river scan, or `--terrain scan.json`; format in `src/terrain.rs`). Today the scan is described to the model (ASCII map + heights); real world-scanning and hard terrain anchoring are next.

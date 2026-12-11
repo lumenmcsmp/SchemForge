@@ -1,0 +1,106 @@
+<!doctype html>
+<html><head><meta charset="utf-8"><title>SchemForge viewer</title>
+<style>
+html,body{margin:0;height:100%;background:#181a21;color:#d8dbe6;font:13px system-ui,sans-serif;overflow:hidden}
+canvas{width:100%;height:100%;display:block;cursor:grab}
+canvas:active{cursor:grabbing}
+#hud{position:fixed;top:10px;left:12px;background:#0009;padding:8px 12px;border-radius:8px;line-height:1.5;pointer-events:none}
+#hud b{font-size:15px}
+#mat{position:fixed;top:10px;right:12px;background:#0009;padding:8px 12px;border-radius:8px;max-height:60vh;overflow:auto;font-size:12px}
+#mat div{display:flex;gap:8px;align-items:center}#mat i{width:10px;height:10px;display:inline-block;border-radius:2px}
+#help{position:fixed;bottom:10px;left:12px;opacity:.6}
+button{background:#2b2f3d;color:#d8dbe6;border:0;border-radius:6px;padding:4px 10px;cursor:pointer;margin-right:4px;pointer-events:auto}
+</style></head><body>
+<canvas id="c"></canvas>
+<div id="hud"><b id="name">waiting for a build…</b><div id="info"></div>
+<div style="margin-top:6px"><button id="rot">auto-rotate: on</button><button id="glass">glass: on</button></div></div>
+<div id="mat"></div>
+<div id="help">drag = orbit · right-drag / shift-drag = pan · wheel = zoom · live: updates when a new build finishes</div>
+<script>
+const cv=document.getElementById('c'),gl=cv.getContext('webgl',{antialias:true});
+const vs=`attribute vec3 p;attribute vec3 c;uniform mat4 m;varying vec3 v;void main(){v=c;gl_Position=m*vec4(p,1.);}`;
+const fs=`precision mediump float;varying vec3 v;uniform float a;void main(){gl_FragColor=vec4(v,a);}`;
+function sh(t,s){const o=gl.createShader(t);gl.shaderSource(o,s);gl.compileShader(o);if(!gl.getShaderParameter(o,gl.COMPILE_STATUS))document.title='shader: '+gl.getShaderInfoLog(o);return o}
+const pr=gl.createProgram();gl.attachShader(pr,sh(gl.VERTEX_SHADER,vs));gl.attachShader(pr,sh(gl.FRAGMENT_SHADER,fs));gl.linkProgram(pr);gl.useProgram(pr);
+const aP=gl.getAttribLocation(pr,'p'),aC=gl.getAttribLocation(pr,'c'),uM=gl.getUniformLocation(pr,'m'),uA=gl.getUniformLocation(pr,'a');
+gl.enable(gl.DEPTH_TEST);gl.clearColor(.094,.102,.129,1);
+let solid={buf:gl.createBuffer(),n:0},glassB={buf:gl.createBuffer(),n:0};
+let cam={yaw:.8,pitch:.5,dist:30,t:[0,0,0]},autoRot=true,showGlass=true,version=-1;
+
+function boxes(s,p){
+  switch(s){
+    case'slab':{const t=p.type;if(t==='double')return[[0,0,0,1,1,1]];return t==='top'?[[0,.5,0,1,1,1]]:[[0,0,0,1,.5,1]]}
+    case'stairs':{const top=p.half==='top',y0=top?0:.5,y1=top?.5:1,f=p.facing;
+      const step=f==='east'?[.5,y0,0,1,y1,1]:f==='west'?[0,y0,0,.5,y1,1]:f==='south'?[0,y0,.5,1,y1,1]:[0,y0,0,1,y1,.5];
+      return[top?[0,.5,0,1,1,1]:[0,0,0,1,.5,1],step]}
+    case'pole':return[[.375,0,.375,.625,1,.625]];
+    case'plate':return[[0,0,0,1,.1875,1]];
+    case'plant':return[[.25,0,.25,.75,.7,.75]];
+    default:return[[0,0,0,1,1,1]]}
+}
+// face: [normal dir, 4 corner picks] ; shade per face
+const FACES=[[[1,0,0],.7,[[1,0,0],[1,1,0],[1,1,1],[1,0,1]]],[[-1,0,0],.7,[[0,0,1],[0,1,1],[0,1,0],[0,0,0]]],
+ [[0,1,0],1,[[0,1,0],[0,1,1],[1,1,1],[1,1,0]]],[[0,-1,0],.5,[[0,0,1],[0,0,0],[1,0,0],[1,0,1]]],
+ [[0,0,1],.85,[[0,0,1],[1,0,1],[1,1,1],[0,1,1]]],[[0,0,-1],.85,[[1,0,0],[0,0,0],[0,1,0],[1,1,0]]]];
+function hash(x,y,z){let h=(x*73856093)^(y*19349663)^(z*83492791);h=(h^(h>>>13))*1274126177;return((h^(h>>>16))&255)/255}
+
+function build(m){
+  const [sx,sy,sz]=m.size,pal=m.palette,B=m.blocks;
+  const solidMask=new Uint8Array(sx*sy*sz);const at=(x,y,z)=>x+sx*(z+sz*y);
+  for(let i=0;i<B.length;i+=4){const e=pal[B[i+3]];if(e.s==='full')solidMask[at(B[i],B[i+1],B[i+2])]=1}
+  const S=[],G=[];
+  for(let i=0;i<B.length;i+=4){
+    const x=B[i],y=B[i+1],z=B[i+2],e=pal[B[i+3]],out=e.s==='glass'?G:S,bx=boxes(e.s,e.p),j=.94+.12*hash(x,y,z);
+    for(const b of bx){
+      for(const [n,shade,cs] of FACES){
+        // cull faces touching a full opaque neighbour when the box face is on the block boundary
+        const onEdge=(n[0]===1&&b[3]===1)||(n[0]===-1&&b[0]===0)||(n[1]===1&&b[4]===1)||(n[1]===-1&&b[1]===0)||(n[2]===1&&b[5]===1)||(n[2]===-1&&b[2]===0);
+        if(onEdge){const nx=x+n[0],ny=y+n[1],nz=z+n[2];
+          if(nx>=0&&ny>=0&&nz>=0&&nx<sx&&ny<sy&&nz<sz&&solidMask[at(nx,ny,nz)])continue}
+        const f=shade*j,r=e.c[0]/255*f,g=e.c[1]/255*f,bl=e.c[2]/255*f;
+        const q=cs.map(k=>[x+(k[0]?b[3]:b[0]),y+(k[1]?b[4]:b[1]),z+(k[2]?b[5]:b[2])]);
+        for(const t of[0,1,2,0,2,3])out.push(...q[t],r,g,bl)}}}
+  for(const [o,arr] of[[solid,S],[glassB,G]]){gl.bindBuffer(gl.ARRAY_BUFFER,o.buf);gl.bufferData(gl.ARRAY_BUFFER,new Float32Array(arr),gl.STATIC_DRAW);o.n=arr.length/6}
+  cam.t=[sx/2,sy/2,sz/2];cam.dist=Math.max(sx,sy,sz)*1.9+6;
+  document.getElementById('name').textContent=m.name;
+  document.getElementById('info').textContent=`${sx}×${sy}×${sz} · ${B.length/4} blocks`;
+  const counts={};for(let i=0;i<B.length;i+=4){const n=pal[B[i+3]].n;counts[n]=(counts[n]||0)+1}
+  const cmap={};pal.forEach(e=>cmap[e.n]=e.c);
+  document.getElementById('mat').innerHTML=Object.entries(counts).sort((a,b)=>b[1]-a[1]).slice(0,18)
+    .map(([n,c])=>`<div><i style="background:rgb(${cmap[n]})"></i>${c} ${n.replace('minecraft:','')}</div>`).join('');
+}
+function mul(a,b){const o=new Float32Array(16);for(let i=0;i<4;i++)for(let j=0;j<4;j++){let s=0;for(let k=0;k<4;k++)s+=a[k*4+j]*b[i*4+k];o[i*4+j]=s}return o}
+function persp(f,a,n,r){const t=1/Math.tan(f/2);return new Float32Array([t/a,0,0,0,0,t,0,0,0,0,(r+n)/(n-r),-1,0,0,2*r*n/(n-r),0])}
+function look(e,c,u){let z=[e[0]-c[0],e[1]-c[1],e[2]-c[2]];const zl=Math.hypot(...z);z=z.map(v=>v/zl);
+  let x=[u[1]*z[2]-u[2]*z[1],u[2]*z[0]-u[0]*z[2],u[0]*z[1]-u[1]*z[0]];const xl=Math.hypot(...x);x=x.map(v=>v/xl);
+  const y=[z[1]*x[2]-z[2]*x[1],z[2]*x[0]-z[0]*x[2],z[0]*x[1]-z[1]*x[0]];
+  return new Float32Array([x[0],y[0],z[0],0,x[1],y[1],z[1],0,x[2],y[2],z[2],0,-(x[0]*e[0]+x[1]*e[1]+x[2]*e[2]),-(y[0]*e[0]+y[1]*e[1]+y[2]*e[2]),-(z[0]*e[0]+z[1]*e[1]+z[2]*e[2]),1])}
+function draw(o,alpha){if(!o.n)return;gl.bindBuffer(gl.ARRAY_BUFFER,o.buf);gl.enableVertexAttribArray(aP);gl.enableVertexAttribArray(aC);
+  gl.vertexAttribPointer(aP,3,gl.FLOAT,false,24,0);gl.vertexAttribPointer(aC,3,gl.FLOAT,false,24,12);gl.uniform1f(uA,alpha);gl.drawArrays(gl.TRIANGLES,0,o.n)}
+function render(){
+  const w=cv.clientWidth*devicePixelRatio|0,h=cv.clientHeight*devicePixelRatio|0;if(cv.width!==w||cv.height!==h){cv.width=w;cv.height=h}
+  gl.viewport(0,0,w,h);gl.clear(gl.COLOR_BUFFER_BIT|gl.DEPTH_BUFFER_BIT);
+  if(autoRot&&!drag)cam.yaw+=.004;
+  const cp=Math.cos(cam.pitch),e=[cam.t[0]+cam.dist*cp*Math.sin(cam.yaw),cam.t[1]+cam.dist*Math.sin(cam.pitch),cam.t[2]+cam.dist*cp*Math.cos(cam.yaw)];
+  gl.uniformMatrix4fv(uM,false,mul(persp(.9,w/h,.1,2000),look(e,cam.t,[0,1,0])));
+  gl.disable(gl.BLEND);gl.depthMask(true);draw(solid,1);
+  if(showGlass){gl.enable(gl.BLEND);gl.blendFunc(gl.SRC_ALPHA,gl.ONE_MINUS_SRC_ALPHA);gl.depthMask(false);draw(glassB,.38);gl.depthMask(true)}}
+function frame(){render();requestAnimationFrame(frame)}
+let drag=false,lx=0,ly=0,pan=false;
+cv.onmousedown=e=>{drag=true;pan=e.button===2||e.shiftKey;lx=e.clientX;ly=e.clientY};
+addEventListener('mouseup',()=>drag=false);cv.oncontextmenu=e=>e.preventDefault();
+addEventListener('mousemove',e=>{if(!drag)return;const dx=e.clientX-lx,dy=e.clientY-ly;lx=e.clientX;ly=e.clientY;
+  if(pan){const s=cam.dist*.0016;cam.t[0]-=Math.cos(cam.yaw)*dx*s;cam.t[2]+=Math.sin(cam.yaw)*dx*s;cam.t[1]+=dy*s}
+  else{cam.yaw-=dx*.008;cam.pitch=Math.max(-1.5,Math.min(1.5,cam.pitch+dy*.008))}});
+cv.onwheel=e=>{e.preventDefault();cam.dist=Math.max(3,cam.dist*(1+Math.sign(e.deltaY)*.1))};
+document.getElementById('rot').onclick=e=>{autoRot=!autoRot;e.target.textContent='auto-rotate: '+(autoRot?'on':'off')};
+document.getElementById('glass').onclick=e=>{showGlass=!showGlass;e.target.textContent='glass: '+(showGlass?'on':'off')};
+async function poll(){try{const v=+(await (await fetch('/version')).text());
+  if(v!==version&&v>0){version=v;build(await (await fetch('/model.json')).json())}}catch(_){}setTimeout(poll,1200)}
+const INITIAL=/*MODEL*/null;
+if(INITIAL&&INITIAL.size){version=-1;build(INITIAL)}
+poll();render();frame();
+if(location.search.includes('debug')){(()=>{render();const px=new Uint8Array(4);gl.readPixels(cv.width>>1,cv.height>>1,1,1,gl.RGBA,gl.UNSIGNED_BYTE,px);
+ const d=document.createElement('div');d.style='position:fixed;bottom:40px;left:12px;background:#000;padding:6px;color:#0f0';
+ d.textContent=`err=${gl.getError()} solid=${solid.n} glass=${glassB.n} cam=${JSON.stringify(cam)} px=${px} size=${cv.width}x${cv.height} ver=${gl.getParameter(gl.VERSION)}`;document.body.appendChild(d);const c2=document.createElement('canvas');c2.width=cv.width;c2.height=cv.height;c2.style='position:fixed;left:0;top:0;width:100%;height:100%;pointer-events:none';c2.getContext('2d').drawImage(cv,0,0);document.body.appendChild(c2)})()}
+</script></body></html>
