@@ -34,6 +34,7 @@ fn feedback(b: &Built) -> String {
 /// Returns the best build and its raw plan text.
 pub fn run(
     prompt: &str,
+    context: &str,
     max_blocks: usize,
     rounds: usize,
     limits: Limits,
@@ -42,7 +43,7 @@ pub fn run(
 ) -> Result<(Built, String)> {
     let mut msgs: Messages = vec![(
         "user",
-        format!("Build request: {prompt}\nBlock budget: at most {max_blocks} blocks. Reply with the JSON plan only."),
+        format!("Build request: {prompt}\n{context}\nBlock budget: at most {max_blocks} blocks. Reply with the JSON plan only."),
     )];
     let mut text = ask(&msgs)?;
     let mut best = builder::build(Plan::from_text(&text)?, limits)?;
@@ -91,7 +92,7 @@ mod tests {
             }
             Ok(if calls == 1 { BAD } else { GOOD }.to_string())
         };
-        let (b, text) = run("x", 1000, 2, Limits::default(), &mut ask, &mut |_| {}).unwrap();
+        let (b, text) = run("x", "", 1000, 2, Limits::default(), &mut ask, &mut |_| {}).unwrap();
         assert_eq!(calls, 2, "stops once clean");
         assert!(issues(&b).is_empty());
         assert!(text.contains("line"));
@@ -105,7 +106,7 @@ mod tests {
             calls += 1;
             Ok(if calls == 1 { BAD.to_string() } else { "not json".to_string() })
         };
-        let (b, _) = run("x", 1000, 2, Limits::default(), &mut ask, &mut |_| {}).unwrap();
+        let (b, _) = run("x", "", 1000, 2, Limits::default(), &mut ask, &mut |_| {}).unwrap();
         assert_eq!(b.report.floating_blocks, 1);
         assert_eq!(calls, 3);
     }

@@ -4,7 +4,9 @@ use std::time::Instant;
 
 use anyhow::{bail, Context, Result};
 use clap::{Parser, Subcommand, ValueEnum};
+use schemforge::backend::{Attach, Backend};
 use schemforge::builder::{self, Format};
+use schemforge::terrain::{Scan, Terrain};
 use schemforge::claude;
 use schemforge::export::DEFAULT_DATA_VERSION;
 use schemforge::plan::Plan;
@@ -46,20 +48,75 @@ struct OutOpts {
     data_version: i32,
 }
 
+#[derive(clap::Args)]
+struct SourceOpts {
+    /// Use the Anthropic API (needs ANTHROPIC_API_KEY) instead of your local Claude Code login.
+    #[arg(long)]
+    api: bool,
+    /// Model (API: full id, default claude-opus-5-5; Claude Code: alias or id, default = its own default).
+    #[arg(long)]
+    model: Option<String>,
+    /// Attach to the most recent Claude Code session in this directory (forked, original untouched).
+    #[arg(long, conflicts_with_all = ["session", "api"])]
+    attach: bool,
+    /// Attach to a specific Claude Code session id (forked).
+    #[arg(long, conflicts_with = "api")]
+    session: Option<String>,
+    /// Terrain: `flat`, `demo` (simulated hills + river) or a path to a scan JSON.
+    #[arg(long, default_value = "flat")]
+    terrain: String,
+    #[arg(long, default_value_t = 16000)]
+    max_tokens: u32,
+    /// Extra passes where compiler warnings are fed back to Claude (0 = off).
+    #[arg(long, default_value_t = 2)]
+    repair_rounds: usize,
+}
+
+impl SourceOpts {
+    fn backend(&self) -> Result<Backend> {
+        if self.api {
+            let Ok(key) = std::env::var("ANTHROPIC_API_KEY") else { bail!("--api needs ANTHROPIC_API_KEY set") };
+            return Ok(Backend::Api(claude::Client {
+                api_key: key,
+                model: self.model.clone().unwrap_or_else(|| claude::DEFAULT_MODEL.into()),
+                max_tokens: self.max_tokens,
+            }));
+        }
+        let attach = match (&self.session, self.attach) {
+            (Some(id), _) => Attach::Session(id.clone()),
+            (None, true) => Attach::Latest,
+            _ => Attach::No,
+        };
+        Ok(Backend::ClaudeCode { model: self.model.clone(), attach, session: None })
+    }
+
+    fn terrain(&self) -> Result<Terrain> {
+        Ok(match self.terrain.as_str() {
+            "flat" => Terrain::Flat,
+            "demo" | "terrain" => Terrain::Scan(Scan::demo(1)),
+            path => Terrain::Scan(Scan::load(std::path::Path::new(path))?),
+        })
+    }
+}
+
 #[derive(Subcommand)]
 enum Cmd {
+    /// Interactive demo: prompt box, flat/terrain modes, in-terminal preview.
+    Demo {
+        #[command(flatten)]
+        s: SourceOpts,
+        #[arg(short, long, default_value = "out")]
+        out: PathBuf,
+        #[arg(long, default_value_t = 500_000)]
+        max_blocks: usize,
+    },
     /// Compile a JSON build plan into schematic files (+ preview PNG).
     Compile { plan: PathBuf, #[command(flatten)] o: OutOpts },
-    /// Ask Claude to design a build from a prompt, then compile it. Needs ANTHROPIC_API_KEY.
+    /// Ask Claude to design a build from a prompt, then compile it.
     Generate {
         prompt: String,
-        #[arg(long, default_value = claude::DEFAULT_MODEL)]
-        model: String,
-        #[arg(long, default_value_t = 16000)]
-        max_tokens: u32,
-        /// Extra passes where compiler warnings (floating blocks, unsupported lanterns…) are fed back to Claude.
-        #[arg(long, default_value_t = 2)]
-        repair_rounds: usize,
+        #[command(flatten)]
+        s: SourceOpts,
         #[command(flatten)]
         o: OutOpts,
     },
@@ -90,14 +147,22 @@ fn main() -> Result<()> {
             let text = std::fs::read_to_string(&plan).with_context(|| format!("reading {}", plan.display()))?;
             finish(Plan::from_text(&text)?, &o)
         }
-        Cmd::Generate { prompt, model, max_tokens, repair_rounds, o } => {
-            let Ok(key) = std::env::var("ANTHROPIC_API_KEY") else {
-                bail!("set ANTHROPIC_API_KEY (or use `schemforge serve` as an MCP server, which needs no key)")
-            };
-            let client = claude::Client { api_key: &key, model: &model, max_tokens };
+        Cmd::Demo { s, out, max_blocks } => schemforge::demo::Demo {
+            backend: s.backend()?,
+            terrain: s.terrain()?,
+            out,
+            rounds: s.repair_rounds,
+            max_blocks,
+            seed: 1,
+        }
+        .run(),
+        Cmd::Generate { prompt, s, o } => {
+            let mut backend = s.backend()?;
+            let terrain = s.terrain()?;
+            eprintln!("backend: {} | terrain: {}", backend.describe(), terrain.label());
             let mut ask = |m: &schemforge::repair::Messages| {
                 let mut n = 0usize;
-                let r = client.complete(m, |t| {
+                let r = backend.ask(m, |t| {
                     n += t.matches("\"type\"").count();
                     eprint!("\r  planning… {n} ops");
                     let _ = std::io::stderr().flush();
@@ -106,8 +171,9 @@ fn main() -> Result<()> {
                 r
             };
             let limits = Limits { max_blocks: o.max_blocks, ..Limits::default() };
-            let (built, text) =
-                schemforge::repair::run(&prompt, o.max_blocks, repair_rounds, limits, &mut ask, &mut |l| eprintln!("{l}"))?;
+            let (built, text) = schemforge::repair::run(
+                &prompt, &terrain.describe(), o.max_blocks, s.repair_rounds, limits, &mut ask, &mut |l| eprintln!("{l}"),
+            )?;
             std::fs::create_dir_all(&o.out)?;
             std::fs::write(o.out.join(format!("{}.plan.json", builder::slug(&built.plan.name))), &text)?;
             finish_built(built, &o)

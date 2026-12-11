@@ -20,10 +20,21 @@ claude mcp add schemforge -- /path/to/schemforge serve
 # 2. Standalone — Claude API
 ANTHROPIC_API_KEY=... schemforge generate "cozy medieval cottage with a stone turret" -o out/
 
-# 3. Compile a plan you already have
+# 3. Interactive demo (uses your Claude Code login — no API key)
+schemforge demo                       # fresh context per build
+schemforge demo --attach              # fork the latest Claude Code session in this dir (keeps its context)
+schemforge demo --session <id>        # ...or a specific one
+schemforge demo --api                 # Anthropic API instead (ANTHROPIC_API_KEY)
+#   in the prompt: /mode flat|terrain, /seed n, /map, /rounds n, /last, /help
+#   builds render in the terminal (truecolor half-blocks) and export .schem/.litematic/.png
+
+# 4. Compile a plan you already have
 schemforge compile examples/cottage.json -o out/
 ```
 Output: `<name>.schem`, `<name>.litematic`, `<name>.png`. Set `SCHEMFORGE_OUT` for the MCP default folder (default `~/schematics`).
+
+## Terrain modes
+`flat` (default) or `terrain`: a 21x21 heightmap + water mask around the anchor (`--terrain demo` for a simulated hills-and-river scan, or `--terrain scan.json`; format in `src/terrain.rs`). Today the scan is described to the model (ASCII map + heights); real world-scanning and hard terrain anchoring are next.
 
 ## Plan DSL
 `schemforge guide` prints it: `box walls hollow_box pillars line cylinder sphere set gable_roof lean_to_roof`, palette keys, `mix(id:weight,…)` textures, block states.
@@ -32,4 +43,4 @@ Output: `<name>.schem`, `<name>.litematic`, `<name>.png`. Set `SCHEMFORGE_OUT` f
 Flags floating blocks and pop-off placements (standing/hanging lanterns, torches, doors without support).
 
 ## Roadmap
-Block entities (chests/signs), terrain-aware anchoring from a world/region file, auto-repair loop on warnings, eval harness/scorer, more primitives (stairs, arches, spiral stairs).
+Block entities (chests/signs), terrain-aware anchoring from a world/region file (scan → ground-snapping foundations), eval harness/scorer, more primitives (stairs, arches, spiral stairs).

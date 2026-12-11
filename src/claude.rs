@@ -8,13 +8,13 @@ use serde_json::{json, Value};
 pub const GUIDE: &str = include_str!("guide.md");
 pub const DEFAULT_MODEL: &str = "claude-opus-5-5";
 
-pub struct Client<'a> {
-    pub api_key: &'a str,
-    pub model: &'a str,
+pub struct Client {
+    pub api_key: String,
+    pub model: String,
     pub max_tokens: u32,
 }
 
-impl Client<'_> {
+impl Client {
     /// Streams a reply to the conversation, calling `on_text` with each delta. Returns the full text.
     pub fn complete(&self, msgs: &[(&str, String)], mut on_text: impl FnMut(&str)) -> Result<String> {
         let messages: Vec<Value> = msgs.iter().map(|(r, c)| json!({"role": r, "content": c})).collect();
@@ -27,7 +27,7 @@ impl Client<'_> {
             "messages": messages,
         });
         let resp = ureq::post("https://api.anthropic.com/v1/messages")
-            .set("x-api-key", self.api_key)
+            .set("x-api-key", &self.api_key)
             .set("anthropic-version", "2023-06-01")
             .set("content-type", "application/json")
             .timeout(std::time::Duration::from_secs(900))

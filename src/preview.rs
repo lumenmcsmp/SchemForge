@@ -94,3 +94,42 @@ pub fn render_png(g: &Grid) -> anyhow::Result<Vec<u8>> {
     img.write_to(&mut out, image::ImageFormat::Png)?;
     Ok(out.into_inner())
 }
+
+/// Renders an image as truecolor ANSI half-blocks, at most `cols` characters wide.
+pub fn to_ansi(img: &RgbImage, cols: u32) -> String {
+    let (w, h) = img.dimensions();
+    let cols = cols.min(w).max(1);
+    let scale = w as f32 / cols as f32;
+    let rows = ((h as f32 / scale) / 2.0).ceil() as u32;
+    let avg = |cx: u32, cy: u32| -> [u8; 3] {
+        let (x0, y0) = ((cx as f32 * scale) as u32, (cy as f32 * scale / 2.0 * 2.0) as u32);
+        let (x1, y1) = ((((cx + 1) as f32 * scale) as u32).min(w).max(x0 + 1), (((cy as f32 + 1.0) * scale) as u32).min(h).max(y0 + 1));
+        let (mut sum, mut n) = ([0u32; 3], 0u32);
+        for y in y0..y1.min(h) {
+            for x in x0..x1.min(w) {
+                let p = img.get_pixel(x, y).0;
+                for i in 0..3 {
+                    sum[i] += p[i] as u32;
+                }
+                n += 1;
+            }
+        }
+        let n = n.max(1);
+        [(sum[0] / n) as u8, (sum[1] / n) as u8, (sum[2] / n) as u8]
+    };
+    let mut out = String::new();
+    for r in 0..rows {
+        let mut prev: Option<([u8; 3], [u8; 3])> = None;
+        for c in 0..cols {
+            let (top, bot) = (avg(c, r * 2), avg(c, r * 2 + 1));
+            // Only emit colour codes when they change (keeps output ~10x smaller on flat backgrounds).
+            if prev != Some((top, bot)) {
+                out += &format!("\x1b[38;2;{};{};{};48;2;{};{};{}m", top[0], top[1], top[2], bot[0], bot[1], bot[2]);
+                prev = Some((top, bot));
+            }
+            out.push('▀');
+        }
+        out += "\x1b[0m\n";
+    }
+    out
+}
