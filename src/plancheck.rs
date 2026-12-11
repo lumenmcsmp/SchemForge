@@ -48,6 +48,12 @@ pub fn check(plan: &Plan) -> Vec<String> {
         }
     }
 
+    // Terraces: a tier as tall as the build makes a straight pillar, not a stepped pyramid.
+    let coarse: Vec<String> = spires.iter().filter(|(_, o)| o.tier > 1 && o.height / o.tier < 4 && o.radius != o.radius2).map(|(i, o)| format!("{} tier {} height {}", spot(*i, o), o.tier, o.height)).collect();
+    if !coarse.is_empty() {
+        out.push(format!("size check: `tier` is the number of layers per step, so these give fewer than 4 terraces: {} — use tier 2-4 (height/tier = number of steps) or omit it for a smooth slope", coarse.join("; ")));
+    }
+
     // 3. Identical stamped copies.
     for (name, ops) in [("spire", &spires), ("arch", &arches)] {
         let mut groups: Vec<(String, usize)> = Vec::new();
@@ -92,5 +98,12 @@ mod tests {
             {"type":"spire","block":"stone","x":9,"y":0,"z":0,"radius":3,"height":26},
             {"type":"arch","block":"stone","x1":0,"y1":2,"z1":6,"x2":10,"z2":6,"height":9,"thickness":2}]}"#;
         assert!(check(&plan(p)).is_empty());
+    }
+
+    #[test]
+    fn flags_missing_coordinates() {
+        let p = plan(r#"{"ops":[{"type":"box","block":"stone","x1":0,"y1":0,"z1":0,"x2":9,"y2":3},{"type":"box","block":"stone","x1":0,"y1":0,"z1":0,"x2":9,"y2":3,"z2":0}]}"#);
+        assert_eq!(p.missing.len(), 1);
+        assert!(p.missing[0].contains("z2"));
     }
 }

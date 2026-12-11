@@ -29,6 +29,21 @@ pub struct Grid {
     pub data: Vec<u32>,
 }
 
+/// Rotates a grid a quarter turn about the vertical axis (x,z) -> (sz-1-z, x). Block-state facings are not rotated.
+pub fn rotate_y(g: &Grid) -> Grid {
+    let [sx, sy, sz] = g.size;
+    let mut data = vec![0u32; g.data.len()];
+    for y in 0..sy {
+        for z in 0..sz {
+            for x in 0..sx {
+                let (nx, nz) = (sz - 1 - z, x);
+                data[y * sz * sx + nz * sz + nx] = g.data[y * sx * sz + z * sx + x];
+            }
+        }
+    }
+    Grid { origin: g.origin, size: [sz, sy, sx], palette: g.palette.clone(), data }
+}
+
 impl Grid {
     pub fn volume(&self) -> usize {
         self.size[0] * self.size[1] * self.size[2]
@@ -65,6 +80,10 @@ pub struct World {
     lookup: FxHashMap<String, u32>,
     limits: Limits,
     pub truncated: bool,
+    /// positions touched while capturing an op for symmetry
+    log: Option<Vec<(i32, i32, i32)>>,
+    /// secondary material for the current op (`block2`), used by patterns
+    alt: Option<Spec>,
 }
 
 fn ragged_cut(op: &Op, x: i32, z: i32) -> i32 {
@@ -84,6 +103,8 @@ impl World {
             lookup: FxHashMap::default(),
             limits,
             truncated: false,
+            log: None,
+            alt: None,
         }
     }
 
@@ -133,6 +154,9 @@ impl World {
         }
         let id = self.intern(state);
         let pos = (x, y, z);
+        if let Some(l) = &mut self.log {
+            l.push(pos);
+        }
         if self.air[id as usize] {
             self.cells.remove(&pos);
             return;
@@ -142,6 +166,34 @@ impl World {
             return;
         }
         self.cells.insert(pos, id);
+    }
+
+    fn rm(&mut self, x: i32, y: i32, z: i32) {
+        if let Some(l) = &mut self.log {
+            l.push((x, y, z));
+        }
+        self.cells.remove(&(x, y, z));
+    }
+
+    /// Like `put_spec`, but picks `block2` where the op's `pattern` matches (world coordinates, so tiles line up across ops).
+    fn put_pat(&mut self, op: &Op, x: i32, y: i32, z: i32, spec: &Spec) {
+        if let (Some(pat), Some(alt)) = (op.pattern.as_deref(), self.alt.clone()) {
+            let p = op.period.max(2);
+            let hit = match pat.to_ascii_lowercase().as_str() {
+                "checker" => (x + z).rem_euclid(2) == 0,
+                "stripes_x" | "stripes" => x.rem_euclid(p) == 0,
+                "stripes_z" => z.rem_euclid(p) == 0,
+                "grid" => x.rem_euclid(p) == 0 || z.rem_euclid(p) == 0,
+                "dots" => x.rem_euclid(p) == 0 && z.rem_euclid(p) == 0,
+                "diag" => (x + z).rem_euclid(p) == 0,
+                "layers" => y.rem_euclid(p) == 0,
+                _ => false,
+            };
+            if hit {
+                return self.put_spec(x, y, z, &alt);
+            }
+        }
+        self.put_spec(x, y, z, spec);
     }
 
     fn put_spec(&mut self, x: i32, y: i32, z: i32, spec: &Spec) {
@@ -156,6 +208,91 @@ impl World {
     }
 
     fn apply(&mut self, plan: &Plan, op: &Op) {
+        let sym = op.sym.as_deref().map(|s| s.trim().to_ascii_lowercase()).filter(|s| !s.is_empty() && s != "none");
+        match sym {
+            Some(sym) => {
+                let outer = self.log.replace(Vec::new());
+                self.apply_inner(plan, op);
+                let touched = self.log.take().unwrap_or_default();
+                self.log = outer;
+                self.replicate(touched, &sym);
+            }
+            None => self.apply_inner(plan, op),
+        }
+    }
+
+    fn apply_inner(&mut self, plan: &Plan, op: &Op) {
+        if op.kind.eq_ignore_ascii_case("repeat") {
+            return self.repeat(plan, op);
+        }
+        self.alt = op.block2.as_deref().and_then(|b| plan.resolve(b));
+        self.apply_one(plan, op);
+    }
+
+    /// Copies everything an op changed onto its symmetric images (mirror x→-x / z→-z, quarter turns about the origin).
+    fn replicate(&mut self, mut touched: Vec<(i32, i32, i32)>, sym: &str) {
+        touched.sort_unstable();
+        touched.dedup();
+        // (quarter turns, mirror x, mirror z)
+        let ts: Vec<(u8, bool, bool)> = match sym {
+            "x" => vec![(0, true, false)],
+            "z" => vec![(0, false, true)],
+            "xz" | "zx" | "mirror" => vec![(0, true, false), (0, false, true), (0, true, true)],
+            "rot2" => vec![(2, false, false)],
+            "rot4" | "rot" => vec![(1, false, false), (2, false, false), (3, false, false)],
+            "d4" | "all" => vec![(1, false, false), (2, false, false), (3, false, false), (0, true, false), (1, true, false), (2, true, false), (3, true, false)],
+            _ => return,
+        };
+        let snap: Vec<((i32, i32, i32), Option<String>)> =
+            touched.iter().map(|p| (*p, self.cells.get(p).map(|&id| self.names[id as usize].clone()))).collect();
+        for (q, mx, mz) in ts {
+            for ((x, y, z), st) in &snap {
+                let (mut nx, mut nz) = (if mx { -*x } else { *x }, if mz { -*z } else { *z });
+                for _ in 0..q {
+                    (nx, nz) = (-nz, nx);
+                }
+                match st {
+                    Some(state) => self.put(nx, *y, nz, &crate::block::transform_state(state, q, mx, mz)),
+                    None => self.rm(nx, *y, nz),
+                }
+            }
+        }
+    }
+
+    /// Stamps the result of `ops` (compiled in isolation) at several offsets.
+    fn repeat(&mut self, plan: &Plan, op: &Op) {
+        let mut offs: Vec<[i32; 3]> = op
+            .at
+            .iter()
+            .filter(|a| a.len() >= 2)
+            .map(|a| if a.len() >= 3 { [a[0], a[1], a[2]] } else { [a[0], 0, a[1]] })
+            .collect();
+        let n = op.count.clamp(0, 512);
+        if n > 0 && op.radius > 0 {
+            for i in 0..n {
+                let th = (op.angle as f64).to_radians() + std::f64::consts::TAU * i as f64 / n as f64;
+                offs.push([op.x + (op.radius as f64 * th.cos()).round() as i32, op.y, op.z + (op.radius as f64 * th.sin()).round() as i32]);
+            }
+        } else if n > 0 {
+            for i in 0..n {
+                offs.push([op.dx * i, op.dy * i, op.dz * i]);
+            }
+        }
+        offs.truncate(512);
+        let mut scratch = World::new(self.limits);
+        for sub in &op.ops {
+            scratch.apply(plan, sub);
+        }
+        let stamp: Vec<((i32, i32, i32), String)> = scratch.cells.iter().map(|(p, &id)| (*p, scratch.names[id as usize].clone())).collect();
+        for o in offs {
+            for ((x, y, z), st) in &stamp {
+                self.put(x + o[0], y + o[1], z + o[2], st);
+            }
+        }
+        self.truncated |= scratch.truncated;
+    }
+
+    fn apply_one(&mut self, plan: &Plan, op: &Op) {
         match op.kind.to_ascii_lowercase().as_str() {
             "gable_roof" => return self.gable_roof(plan, op),
             "lean_to_roof" => return self.lean_to_roof(plan, op),
@@ -178,7 +315,7 @@ impl World {
             "cylinder" => self.cylinder(op, &spec),
             "sphere" => self.sphere(op, &spec),
             "arch" => self.arch(op, &spec),
-            "spire" => self.spire(op, &spec),
+            "spire" | "pyramid" => self.spire(plan, op, &spec),
             "scatter" => self.scatter(op, &spec),
             "terrain" => self.terrain(plan, op, &spec),
             "stairs" => self.stairs(plan, op, &spec),
@@ -199,7 +336,7 @@ impl World {
                     if hollow && x > x0 && x < x1 && y > y0 && y < y1 && z > z0 && z < z1 {
                         continue;
                     }
-                    self.put_spec(x, y, z, spec);
+                    self.put_pat(op, x, y, z, spec);
                 }
             }
         }
@@ -216,7 +353,7 @@ impl World {
                         continue;
                     }
                     if x == x0 || x == x1 || z == z0 || z == z1 {
-                        self.put_spec(x, y, z, spec);
+                        self.put_pat(op, x, y, z, spec);
                     }
                 }
             }
@@ -249,7 +386,7 @@ impl World {
         let r = op.radius.clamp(1, b);
         let h = op.height.clamp(1, b * 2);
         let outer = (r as f64 + 0.35).powi(2);
-        let inner = if op.hollow { ((r as f64 - 0.65).max(0.0)).powi(2) } else { -1.0 };
+        let inner = if op.radius2 > 0 { ((op.radius2.min(r) as f64 - 0.65).max(0.0)).powi(2) } else if op.hollow { ((r as f64 - 0.65).max(0.0)).powi(2) } else { -1.0 };
         for dy in 0..h {
             for dx in -r..=r {
                 for dz in -r..=r {
@@ -312,7 +449,7 @@ impl World {
 
     /// Tapered tower: cross-section shrinks from `radius` (base) to `radius2` (top) along `curve`, square or `round`.
     /// `jag` roughens the silhouette (vertical rock strata + per-column edge noise); `leanX/leanZ` shift the top sideways.
-    fn spire(&mut self, op: &Op, spec: &Spec) {
+    fn spire(&mut self, plan: &Plan, op: &Op, spec: &Spec) {
         let (r0, r1) = (op.radius.max(1) as f64, op.radius2.max(0) as f64);
         let h = op.height.clamp(1, self.limits.bound * 2);
         let curve = if op.curve > 0.0 { op.curve as f64 } else { 1.0 };
@@ -324,20 +461,52 @@ impl World {
                 dx.abs() <= r && dz.abs() <= r
             }
         };
+        let tier = op.tier.max(1);
+        let thick = if op.thickness > 0 { op.thickness as f64 } else if op.stair_block.is_some() { 2.0 } else { 1.0 };
+        let stairs = if op.round { None } else { op.stair_block.as_deref().and_then(|b| plan.resolve(b)) };
+        let tiers = ((h + tier - 1) / tier).max(1);
+        let radius_at = |dy: i32| -> f64 {
+            let k = (dy / tier).min(tiers - 1);
+            let t = if tiers > 1 { k as f64 / (tiers - 1) as f64 } else { 0.0 };
+            r0 + (r1 - r0) * t.powf(curve)
+        };
         for dy in 0..h {
+            let r = radius_at(dy);
             let t = if h > 1 { dy as f64 / (h - 1) as f64 } else { 0.0 };
-            let r = r0 + (r1 - r0) * t.powf(curve);
             let (ox, oz) = ((op.lean_x as f64 * t).round() as i32, (op.lean_z as f64 * t).round() as i32);
             // Whole-layer wobble keeps the profile uneven; per-column noise (stable over 3-block strata) makes ridges.
             let wobble = (crate::mix::unit_hash(op.seed, 0, dy, 91) as f64 - 0.5) * jag;
             let reach = (r + jag * 2.0).ceil() as i32 + 1;
+            let (r_up, r_down) = (radius_at((dy + 1).min(h - 1)), radius_at((dy - 1).max(0)));
             for dx in -reach..=reach {
                 for dz in -reach..=reach {
                     let n = if jag > 0.0 { (crate::mix::unit_hash(op.seed, dx, dy / 3, dz) as f64 - 0.5) * 2.0 * jag } else { 0.0 };
                     let reff = (r + wobble + n).max(if r > 0.5 { 0.6 } else { 0.0 });
                     let (fx, fz) = (dx as f64, dz as f64);
-                    if !inside(fx, fz, reff) || (op.hollow && inside(fx, fz, reff - 1.0) && dy > 0 && dy < h - 1) {
+                    if !inside(fx, fz, reff) || (op.hollow && inside(fx, fz, reff - thick) && dy > 0 && dy < h - 1) {
                         continue;
+                    }
+                    if let Some(st) = &stairs {
+                        // Outer ring cells whose top (or underside, for inverted pyramids) is exposed become inward-facing stairs.
+                        let ring = !inside(fx, fz, r - 1.0);
+                        let top_open = dy == h - 1 || !inside(fx, fz, r_up);
+                        let bottom_open = dy == 0 || !inside(fx, fz, r_down);
+                        if ring && (top_open != bottom_open || (top_open && bottom_open && r1 >= r0)) && dy > 0 && dy < h - 1 {
+                            let half = if top_open && !(bottom_open && r1 < r0) { "bottom" } else { "top" };
+                            let fxd = if dx > 0 { "west" } else { "east" };
+                            let fzd = if dz > 0 { "north" } else { "south" };
+                            let right_of = |f: &str| match f { "north" => "east", "south" => "west", "east" => "south", _ => "north" };
+                            let (facing, shape) = if dx.abs() == dz.abs() && dx != 0 {
+                                (fxd, if right_of(fxd) == fzd { "outer_right" } else { "outer_left" })
+                            } else if dx.abs() > dz.abs() {
+                                (fxd, "straight")
+                            } else {
+                                (fzd, "straight")
+                            };
+                            let state = st.pick(op.x + dx + ox, op.y + dy, op.z + dz + oz).to_string();
+                            self.put(op.x + dx + ox, op.y + dy, op.z + dz + oz, &crate::block::with_props(&state, &format!("facing={facing},half={half},shape={shape}")));
+                            continue;
+                        }
                     }
                     self.put_spec(op.x + dx + ox, op.y + dy, op.z + dz + oz, spec);
                 }
@@ -387,7 +556,7 @@ impl World {
                 let surf = op.y + (amp * f).round() as i32;
                 if surf < op.y {
                     for y in surf + 1..=op.y {
-                        self.cells.remove(&(x, y, z));
+                        self.rm(x, y, z);
                     }
                 }
                 for y in self.range(floor, surf) {
@@ -465,7 +634,7 @@ impl World {
         // Applied after the scan so one scatter never cascades into itself.
         for (x, y, z) in hits {
             if mode == "erode" {
-                self.cells.remove(&(x, y, z));
+                self.rm(x, y, z);
             } else {
                 self.put_spec(x, y, z, spec);
             }
@@ -745,6 +914,39 @@ mod tests {
         assert!(arch("stepped") > arch("round") && arch("round") > arch("pointed"));
         let rag = count(r#"{"ops":[{"type":"walls","block":"stone","x1":0,"y1":0,"z1":0,"x2":12,"y2":8,"z2":12,"ragged":5,"seed":2}]}"#);
         assert!(rag < count(r#"{"ops":[{"type":"walls","block":"stone","x1":0,"y1":0,"z1":0,"x2":12,"y2":8,"z2":12}]}"#));
+    }
+
+    #[test]
+    fn symmetry_repeat_patterns_pyramids() {
+        let compile = |json: &str| World::compile(&plan(json), Limits::default());
+        // sym xz mirrors a stair into 4 quadrants with mirrored facings
+        let w = compile(r#"{"ops":[{"type":"set","block":"minecraft:oak_stairs[facing=east]","x":3,"y":0,"z":2,"sym":"xz"}]}"#);
+        let g = w.into_grid().unwrap();
+        assert_eq!(g.block_count(), 4);
+        assert!(g.palette.iter().any(|s| s.contains("facing=west")) && g.palette.iter().any(|s| s.contains("facing=east")));
+        // rot4 gives 4 copies at distinct positions
+        assert_eq!(compile(r#"{"ops":[{"type":"set","block":"stone","x":3,"y":0,"z":1,"sym":"rot4"}]}"#).len(), 4);
+        // sym keeps scatter-erode consistent: still deterministic and symmetric in count terms
+        let a = compile(r#"{"ops":[{"type":"box","block":"stone","x1":2,"y1":0,"z1":2,"x2":6,"y2":3,"z2":6,"sym":"xz"}]}"#).len();
+        assert_eq!(a, 5 * 5 * 4 * 4);
+        // repeat: linear + ring + explicit offsets
+        assert_eq!(compile(r#"{"ops":[{"type":"repeat","count":5,"dx":4,"ops":[{"type":"box","block":"stone","x1":0,"y1":0,"z1":0,"x2":1,"y2":1,"z2":1}]}]}"#).len(), 40);
+        assert_eq!(compile(r#"{"ops":[{"type":"repeat","count":6,"radius":20,"x":0,"z":0,"ops":[{"type":"set","block":"stone","x":0,"y":0,"z":0}]}]}"#).len(), 6);
+        assert_eq!(compile(r#"{"ops":[{"type":"repeat","at":[[0,0],[10,0,10],[20,5]],"ops":[{"type":"set","block":"stone","x":0,"y":0,"z":0}]}]}"#).len(), 3);
+        // pattern dots: 1 in 16 cells at period 4
+        let w = compile(r#"{"ops":[{"type":"box","block":"stone","block2":"gold_block","pattern":"dots","period":4,"x1":0,"y1":0,"z1":0,"x2":15,"y2":0,"z2":15}]}"#);
+        let g = w.into_grid().unwrap();
+        assert_eq!(g.materials().iter().find(|m| m.0 == "minecraft:gold_block").unwrap().1, 16);
+        // annulus has a hole; tiered spire has terraces; inverted pyramid with stair edges
+        let ring = compile(r#"{"ops":[{"type":"cylinder","block":"stone","x":0,"y":0,"z":0,"radius":8,"radius2":5,"height":1}]}"#).len();
+        let disc = compile(r#"{"ops":[{"type":"cylinder","block":"stone","x":0,"y":0,"z":0,"radius":8,"height":1}]}"#).len();
+        assert!(ring < disc && ring > 40);
+        let tiered = compile(r#"{"ops":[{"type":"pyramid","block":"stone","x":0,"y":0,"z":0,"radius":10,"radius2":2,"height":12,"tier":3}]}"#).into_grid().unwrap();
+        let smooth = compile(r#"{"ops":[{"type":"pyramid","block":"stone","x":0,"y":0,"z":0,"radius":10,"radius2":2,"height":12}]}"#).into_grid().unwrap();
+        assert!(tiered.block_count() > smooth.block_count());
+        let inv = compile(r#"{"palette":{"S":"minecraft:stone_brick_stairs"},"ops":[{"type":"pyramid","block":"stone","stairBlock":"S","hollow":true,"x":0,"y":0,"z":0,"radius":1,"radius2":12,"height":12}]}"#).into_grid().unwrap();
+        assert!(inv.palette.iter().any(|s| s.contains("half=top") && s.contains("stone_brick_stairs")));
+        assert!(inv.palette.iter().any(|s| s.contains("shape=outer_")));
     }
 
     #[test]

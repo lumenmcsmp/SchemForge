@@ -90,3 +90,9 @@ With a reference image, `--visual-rounds N` (default 1; `/visual N` in the demo)
 ### Proportion checks
 
 Besides floating blocks and unknown ids, the repair loop flags plan-level size problems: hairline arches (thickness < 2), arches that are small next to the spires around them, and many identical stamped spires/arches.
+
+### Monument-scale primitives
+
+For big architecture (temples, plazas, pyramids): `sym` on any op (`x`, `z`, `xz`, `rot2`, `rot4`, `d4`) mirrors/rotates everything it builds, including stair/fence facings; `repeat` stamps sub-ops in rows, rings or at listed offsets; `box`/`walls` take `block2` + `pattern` (dots, stripes, grid, checker, diag, layers); `cylinder` with `radius2` makes rings; `pyramid` (alias of `spire`) supports `tier` terraces, hollow `thickness`, inverted shapes and `stairBlock` sloped edges; plan-level `"floating": true` for levitating builds. The compiler also warns when a coordinate such as `z2` is missing from an op (it would silently default to 0).
+
+`schemforge inspect <file> [--layers] [--slice y] [--rot n]` prints stats, a per-layer summary or a top-down map, and renders a textured PNG of any `.schem`/`.litematic`, handy for studying existing builds.

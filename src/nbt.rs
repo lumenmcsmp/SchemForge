@@ -11,6 +11,8 @@ pub enum Tag {
     Short(i16),
     Int(i32),
     Long(i64),
+    Float(f32),
+    Double(f64),
     Str(String),
     ByteArray(Vec<u8>),
     IntArray(Vec<i32>),
@@ -34,6 +36,8 @@ impl Tag {
             Tag::Short(_) => 2,
             Tag::Int(_) => 3,
             Tag::Long(_) => 4,
+            Tag::Float(_) => 5,
+            Tag::Double(_) => 6,
             Tag::Str(_) => 8,
             Tag::ByteArray(_) => 7,
             Tag::IntArray(_) => 11,
@@ -62,6 +66,8 @@ fn write_payload(out: &mut Vec<u8>, tag: &Tag) {
         Tag::Short(v) => out.extend_from_slice(&v.to_be_bytes()),
         Tag::Int(v) => out.extend_from_slice(&v.to_be_bytes()),
         Tag::Long(v) => out.extend_from_slice(&v.to_be_bytes()),
+        Tag::Float(v) => out.extend_from_slice(&v.to_be_bytes()),
+        Tag::Double(v) => out.extend_from_slice(&v.to_be_bytes()),
         Tag::Str(v) => write_str(out, v),
         Tag::ByteArray(v) => {
             out.extend_from_slice(&(v.len() as i32).to_be_bytes());
@@ -140,6 +146,8 @@ fn read_payload(c: &mut Cur, id: u8) -> Result<Tag> {
         2 => Tag::Short(i16::from_be_bytes(c.take(2)?.try_into()?)),
         3 => Tag::Int(c.i32()?),
         4 => Tag::Long(i64::from_be_bytes(c.take(8)?.try_into()?)),
+        5 => Tag::Float(f32::from_be_bytes(c.take(4)?.try_into()?)),
+        6 => Tag::Double(f64::from_be_bytes(c.take(8)?.try_into()?)),
         8 => Tag::Str(c.string()?),
         7 => {
             let n = c.i32()? as usize;

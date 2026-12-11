@@ -143,6 +143,25 @@ enum Cmd {
         #[arg(long)]
         no_open: bool,
     },
+    /// Print stats of a .schem/.litematic/plan and render a textured preview PNG (for studying existing builds).
+    Inspect {
+        file: PathBuf,
+        /// Output PNG (default: next to the file's name in the current directory).
+        #[arg(long)]
+        png: Option<PathBuf>,
+        /// Longest image side in pixels.
+        #[arg(long, default_value_t = 1500)]
+        size: i32,
+        /// Rotate the camera by n quarter turns (0-3) to see the other sides.
+        #[arg(long, default_value_t = 0)]
+        rot: usize,
+        /// Also print a per-layer block count and a top-down view of the lowest ground layers.
+        #[arg(long)]
+        layers: bool,
+        /// Print a top-down character map of layer y (legend below it).
+        #[arg(long)]
+        slice: Option<usize>,
+    },
     /// Compile a JSON build plan into schematic files (+ preview PNG).
     Compile { plan: PathBuf, #[command(flatten)] o: OutOpts },
     /// Ask Claude to design a build from a prompt, then compile it.
@@ -245,6 +264,77 @@ fn main() -> Result<()> {
             meta.backend = backend.describe();
             meta.tokens = backend.usage;
             finish_built(built, &o, Some(&text), meta)
+        }
+        Cmd::Inspect { file, png, size, rot, layers, slice } => {
+            let (name, mut grid) = schemforge::import::load(&store::viewable(&file))?;
+            println!("{name}: {}x{}x{}, {} blocks, {} states", grid.size[0], grid.size[1], grid.size[2], grid.block_count(), grid.palette.len());
+            for (b, n) in grid.materials().iter().take(30) {
+                println!("{n:8}  {b}");
+            }
+            if layers {
+                let [sx, sy, sz] = grid.size;
+                for y in 0..sy {
+                    let mut n = 0;
+                    let (mut x0, mut x1, mut z0, mut z1) = (usize::MAX, 0, usize::MAX, 0);
+                    for x in 0..sx {
+                        for z in 0..sz {
+                            if grid.at(x, y, z) != 0 {
+                                n += 1;
+                                x0 = x0.min(x);
+                                x1 = x1.max(x);
+                                z0 = z0.min(z);
+                                z1 = z1.max(z);
+                            }
+                        }
+                    }
+                    if n > 0 {
+                        println!("y={y:3}: {n:6} blocks, x {x0}..{x1} ({}), z {z0}..{z1} ({})", x1 - x0 + 1, z1 - z0 + 1);
+                    } else {
+                        println!("y={y:3}: empty");
+                    }
+                }
+            }
+            if let Some(y) = slice.filter(|y| *y < grid.size[1]) {
+                let [sx, _, sz] = grid.size;
+                let mut legend: Vec<(String, char)> = Vec::new();
+                let glyphs: Vec<char> = "#abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789%&*+=~".chars().collect();
+                for z in 0..sz {
+                    let mut row = String::new();
+                    for x in 0..sx {
+                        let id = grid.at(x, y, z) as usize;
+                        if id == 0 {
+                            row.push('.');
+                            continue;
+                        }
+                        let base = schemforge::block::base_id(&grid.palette[id]).trim_start_matches("minecraft:").to_string();
+                        let c = match legend.iter().find(|l| l.0 == base) {
+                            Some(l) => l.1,
+                            None => {
+                                let c = glyphs[legend.len() % glyphs.len()];
+                                legend.push((base, c));
+                                c
+                            }
+                        };
+                        row.push(c);
+                    }
+                    println!("{row}");
+                }
+                for (b, c) in legend {
+                    println!("{c} = {b}");
+                }
+            }
+            for _ in 0..rot % 4 {
+                grid = schemforge::world::rotate_y(&grid);
+            }
+            let img = if schemforge::render3d::available() {
+                schemforge::render3d::render(&grid, schemforge::render3d::scale_for(&grid, size))
+            } else {
+                schemforge::preview::render(&grid, 8)
+            };
+            let out = png.unwrap_or_else(|| PathBuf::from(format!("{}.png", builder::slug(&name))));
+            img.save(&out)?;
+            println!("preview → {}", out.display());
+            Ok(())
         }
         Cmd::View { file, port, no_open } => {
             let (name, grid) = schemforge::import::load(&store::viewable(&file))?;

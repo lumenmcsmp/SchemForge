@@ -12,8 +12,13 @@ use crate::mix::{is_mix, one, parse_mix, Spec};
 pub struct Plan {
     pub name: String,
     pub summary: String,
+    /// Deliberately levitating build (floating islands, inverted pyramids): skips the floating-blocks check.
+    pub floating: bool,
     pub palette: BTreeMap<String, String>,
     pub ops: Vec<Op>,
+    /// Filled by `from_text`: required coordinates the model left out (they silently default to 0).
+    #[serde(skip)]
+    pub missing: Vec<String>,
 }
 
 #[derive(Debug, Default, Clone, Serialize, Deserialize)]
@@ -59,6 +64,23 @@ pub struct Op {
     /// `terrain`: surface layer block (e.g. grass_block) and noise feature size in blocks (default 8). `stairs`: optional fill block under the steps.
     pub top_block: Option<String>,
     pub scale: i32,
+    /// Any op: replicate its result by symmetry about x=0 / z=0: `x`, `z`, `xz` (4 mirrored quadrants), `rot2`, `rot4`, `d4` (all 8).
+    pub sym: Option<String>,
+    /// `repeat`: sub-ops (defined where the FIRST copy goes) stamped at `at` offsets ([x,z] or [x,y,z]),
+    /// or `count` copies stepped by `dx,dy,dz`, or `count` copies on a ring (`radius` around `x`,`z`, start `angle` degrees).
+    pub ops: Vec<Op>,
+    pub at: Vec<Vec<i32>>,
+    pub count: i32,
+    pub dx: i32,
+    pub dy: i32,
+    pub dz: i32,
+    pub angle: f32,
+    /// `box`/`walls`: second block + `pattern` (`checker`, `stripes_x`, `stripes_z`, `grid`, `dots`, `diag`, `layers`) with `period` (default 2).
+    pub block2: Option<String>,
+    pub pattern: Option<String>,
+    pub period: i32,
+    /// `spire`: terrace height in layers (1 = smooth slope, 3 = broad steps).
+    pub tier: i32,
     pub axis: Option<String>,
     pub facing: Option<String>,
     pub stair_block: Option<String>,
@@ -77,6 +99,9 @@ impl Plan {
             _ => anyhow::bail!("no JSON object found in plan text ({} bytes)", t.len()),
         };
         let mut plan: Plan = serde_json::from_str(json)?;
+        if let Ok(v) = serde_json::from_str::<serde_json::Value>(json) {
+            plan.missing = missing_fields(v.get("ops"), "");
+        }
         if plan.name.trim().is_empty() {
             plan.name = "Generated Build".into();
         }
@@ -103,4 +128,35 @@ impl Plan {
             Some(one(raw))
         }
     }
+}
+
+fn required(kind: &str) -> &'static [&'static str] {
+    match kind {
+        "box" | "hollow_box" | "walls" | "pillars" | "line" | "scatter" => &["x1", "y1", "z1", "x2", "y2", "z2"],
+        "terrain" => &["x1", "z1", "x2", "z2"],
+        "arch" => &["x1", "y1", "z1", "x2", "z2"],
+        "cylinder" | "spire" | "pyramid" => &["x", "y", "z", "radius", "height"],
+        "sphere" => &["x", "y", "z", "radius"],
+        "stairs" => &["x", "y", "z", "height"],
+        "set" => &["x", "y", "z"],
+        "gable_roof" | "lean_to_roof" => &["x1", "z1", "x2", "z2"],
+        _ => &[],
+    }
+}
+
+/// Coordinates absent from the raw JSON (serde would silently default them to 0, e.g. a box with no `z2`).
+fn missing_fields(ops: Option<&serde_json::Value>, prefix: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let Some(arr) = ops.and_then(|o| o.as_array()) else { return out };
+    for (i, op) in arr.iter().enumerate() {
+        let kind = op.get("type").and_then(|t| t.as_str()).unwrap_or("").to_ascii_lowercase();
+        let miss: Vec<&str> = required(&kind).iter().copied().filter(|k| op.get(*k).is_none()).collect();
+        if !miss.is_empty() {
+            out.push(format!("op #{prefix}{i} ({kind}) is missing {} — absent coordinates default to 0, so it does not span what you intended; give every coordinate explicitly", miss.join(", ")));
+        }
+        if kind == "repeat" {
+            out.extend(missing_fields(op.get("ops"), &format!("{prefix}{i}.")));
+        }
+    }
+    out
 }
