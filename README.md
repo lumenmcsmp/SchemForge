@@ -35,7 +35,17 @@ schemforge view build.litematic       # orbit/pan/zoom; `schemforge demo --view`
 # 5. Compile a plan you already have
 schemforge compile examples/cottage.json -o out/
 ```
-Output: `<name>.schem`, `<name>.litematic`, `<name>.png`. Set `SCHEMFORGE_OUT` for the MCP default folder (default `~/schematics`).
+## Output layout
+Builds never overwrite each other: every build gets its own folder under the base dir (`-o`, default `out/`; MCP default `$SCHEMFORGE_OUT` or `~/schematics`):
+```
+out/
+  20261211-000251_mossy_test_cottage/
+    mossy_test_cottage.schem  .litematic  .png   # exports + preview
+    plan.json                                     # the plan the model wrote
+    meta.json                                     # prompt, terrain, backend, tokens/cost, time, size, warnings
+  latest -> 20261211-000251_mossy_test_cottage    # symlink to the newest
+```
+`schemforge list` (or `/list` in the demo) shows saved builds; `schemforge view out/latest` opens one.
 
 ## Viewer
 Colour-only (no textures, so no Minecraft assets are needed) but shapes are approximated: stairs, slabs, fences/lanterns, carpets, plants, translucent glass. Unlike [schematicwebviewer](https://github.com/enginehub/schematicwebviewer) it does not render real textures or models.

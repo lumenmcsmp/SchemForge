@@ -14,6 +14,7 @@ pub mod nbt;
 pub mod plan;
 pub mod preview;
 pub mod repair;
+pub mod store;
 pub mod terrain;
 pub mod viewer;
 pub mod usage;

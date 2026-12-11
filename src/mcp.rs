@@ -27,7 +27,7 @@ fn tools() -> Value {
           "type": "object",
           "properties": {
             "plan": {"description": "The build plan object (or its JSON string).", "type": ["object", "string"]},
-            "output_dir": {"type": "string", "description": "Directory for the files. Defaults to $SCHEMFORGE_OUT or ~/schematics."},
+            "output_dir": {"type": "string", "description": "Base directory; each build gets its own timestamped subfolder. Defaults to $SCHEMFORGE_OUT or ~/schematics."},
             "format": {"type": "string", "enum": ["schem", "litematic", "both"], "default": "both"},
             "max_blocks": {"type": "integer", "default": 500000}
           },
@@ -72,12 +72,12 @@ fn build_structure(args: &Value) -> Value {
         Ok(b) => b,
         Err(e) => return err(e.to_string()),
     };
-    let files = match builder::write_files(&built, &dir, format, DEFAULT_DATA_VERSION) {
+    let (saved, files) = match crate::store::save(&dir, &built, None, crate::store::Meta::for_build(&built), format, DEFAULT_DATA_VERSION) {
         Ok(f) => f,
         Err(e) => return err(format!("write failed: {e:#}")),
     };
     let mut msg = builder::summary(&built);
-    msg += "Files:\n";
+    msg += &format!("Saved in a new folder (builds never overwrite each other): {}\nFiles:\n", saved.display());
     for f in &files {
         msg += &format!("  {}\n", f.display());
     }

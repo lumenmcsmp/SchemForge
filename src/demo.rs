@@ -13,6 +13,7 @@ use anyhow::Result;
 use crate::backend::Backend;
 use crate::builder::{self, Built, Format};
 use crate::cancel;
+use crate::store;
 use crate::export::DEFAULT_DATA_VERSION;
 use crate::terrain::{Scan, Terrain};
 use crate::viewer::Viewer;
@@ -38,6 +39,7 @@ const HELP: &str = "\
   /seed <n>           re-roll the simulated terrain
   /map                show the terrain map the model sees
   /rounds <n>         repair rounds (0 = off)
+  /list               your saved builds (newest first) in the output folder
   /usage              tokens (and cost, when known) used this session
   /last               re-show the last build (materials + preview)
   /quit               leave  (also: quit, exit, /q, Ctrl+D; Ctrl+C at the prompt)";
@@ -64,7 +66,7 @@ fn show(b: &Built, files: &[PathBuf]) {
 
 impl Demo {
     fn banner(&self) {
-        println!("SchemForge demo  —  mode: {}  |  backend: {}  |  out: {}", self.terrain.label(), self.backend.describe(), self.out.display());
+        println!("SchemForge demo  —  mode: {}  |  backend: {}  |  builds → {}/<timestamp>_<name>/", self.terrain.label(), self.backend.describe(), self.out.display());
         println!("Describe a build.  /help for commands, /stop or Ctrl+C cancels the model, /quit leaves.");
     }
 
@@ -97,9 +99,15 @@ impl Demo {
                 return Err(e);
             }
         };
-        let files = builder::write_files(&built, &self.out, Format::Both, DEFAULT_DATA_VERSION)?;
-        std::fs::write(self.out.join(format!("{}.plan.json", builder::slug(&built.plan.name))), text)?;
+        let mut meta = store::Meta::for_build(&built);
+        meta.prompt = Some(prompt.to_string());
+        meta.terrain = self.terrain.label().to_string();
+        meta.backend = self.backend.describe();
+        meta.tokens = used;
+        meta.seconds = t0.elapsed().as_secs_f64();
+        let (dir, files) = store::save(&self.out, &built, Some(&text), meta, Format::Both, DEFAULT_DATA_VERSION)?;
         show(&built, &files);
+        println!("  saved in {}", dir.display());
         if let Some(v) = viewer {
             v.set(&built.plan.name, &built.grid);
         }
@@ -184,6 +192,15 @@ impl Demo {
             match cmd {
                 "/help" | "/?" => println!("{HELP}"),
                 "/view" => self.start_viewer(&mut viewer, &last),
+                "/list" => {
+                    let all = store::list(&self.out);
+                    if all.is_empty() {
+                        println!("no builds in {} yet", self.out.display());
+                    }
+                    for (d, m) in all.iter().take(15) {
+                        println!("{}", store::describe(d, m));
+                    }
+                }
                 "/usage" => println!("session: {}", self.backend.usage),
                 "/mode" => match arg {
                     "flat" => self.terrain = Terrain::Flat,

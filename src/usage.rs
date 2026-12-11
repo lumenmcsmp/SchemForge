@@ -1,8 +1,10 @@
 //! Token / cost accounting.
 
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-#[derive(Default, Clone, Copy, Debug, PartialEq)]
+#[derive(Default, Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct Usage {
     pub input: u64,
     pub output: u64,

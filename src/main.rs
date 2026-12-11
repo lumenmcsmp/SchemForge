@@ -6,6 +6,7 @@ use anyhow::{bail, Context, Result};
 use clap::{Parser, Subcommand, ValueEnum};
 use schemforge::backend::{Attach, Backend, Kind};
 use schemforge::builder::{self, Format};
+use schemforge::store;
 use schemforge::terrain::{Scan, Terrain};
 use schemforge::claude;
 use schemforge::export::DEFAULT_DATA_VERSION;
@@ -38,6 +39,7 @@ impl From<Fmt> for Format {
 
 #[derive(clap::Args)]
 struct OutOpts {
+    /// Base folder; every build is saved in its own `<timestamp>_<name>/` subfolder.
     #[arg(short, long, default_value = "out")]
     out: PathBuf,
     #[arg(short, long, value_enum, default_value = "both")]
@@ -115,7 +117,7 @@ enum Cmd {
         #[arg(long, default_value_t = 8765)]
         port: u16,
     },
-    /// Open a 3D viewer for a .schem, .litematic or plan .json file.
+    /// Open a 3D viewer for a .schem, .litematic or plan .json file, or a build folder (e.g. out/latest).
     View {
         file: PathBuf,
         #[arg(long, default_value_t = 8765)]
@@ -134,21 +136,25 @@ enum Cmd {
         #[command(flatten)]
         o: OutOpts,
     },
+    /// List saved builds (newest first).
+    List {
+        #[arg(short, long, default_value = "out")]
+        out: PathBuf,
+        #[arg(short, default_value_t = 20)]
+        n: usize,
+    },
     /// Run as an MCP server over stdio (no API key needed; the host model writes the plan).
     Serve,
     /// Print the plan DSL guide (the system prompt).
     Guide,
 }
 
-fn finish(plan: Plan, o: &OutOpts) -> Result<()> {
-    finish_built(builder::build(plan, Limits { max_blocks: o.max_blocks, ..Limits::default() })?, o)
-}
-
-fn finish_built(built: builder::Built, o: &OutOpts) -> Result<()> {
+fn finish_built(built: builder::Built, o: &OutOpts, plan_text: Option<&str>, meta: store::Meta) -> Result<()> {
     let t0 = Instant::now();
-    let files = builder::write_files(&built, &o.out, o.format.into(), o.data_version)?;
+    let (dir, files) = store::save(&o.out, &built, plan_text, meta, o.format.into(), o.data_version)?;
     print!("{}", builder::summary(&built));
     println!("compiled+exported in {:?}", t0.elapsed());
+    println!("saved in {}", dir.display());
     for f in files {
         println!("  → {}", f.display());
     }
@@ -159,7 +165,9 @@ fn main() -> Result<()> {
     match Cli::parse().cmd {
         Cmd::Compile { plan, o } => {
             let text = std::fs::read_to_string(&plan).with_context(|| format!("reading {}", plan.display()))?;
-            finish(Plan::from_text(&text)?, &o)
+            let built = builder::build(Plan::from_text(&text)?, Limits { max_blocks: o.max_blocks, ..Limits::default() })?;
+            let meta = store::Meta::for_build(&built);
+            finish_built(built, &o, Some(&text), meta)
         }
         Cmd::Demo { s, out, max_blocks, view, port } => schemforge::demo::Demo {
             backend: s.backend()?,
@@ -199,12 +207,15 @@ fn main() -> Result<()> {
                 other => other?,
             };
             eprintln!("usage: {}", backend.usage);
-            std::fs::create_dir_all(&o.out)?;
-            std::fs::write(o.out.join(format!("{}.plan.json", builder::slug(&built.plan.name))), &text)?;
-            finish_built(built, &o)
+            let mut meta = store::Meta::for_build(&built);
+            meta.prompt = Some(prompt.clone());
+            meta.terrain = terrain.label().to_string();
+            meta.backend = backend.describe();
+            meta.tokens = backend.usage;
+            finish_built(built, &o, Some(&text), meta)
         }
         Cmd::View { file, port, no_open } => {
-            let (name, grid) = schemforge::import::load(&file)?;
+            let (name, grid) = schemforge::import::load(&store::viewable(&file))?;
             let v = schemforge::viewer::Viewer::start(port)?;
             v.set(&name, &grid);
             println!("{} — {}x{}x{}, {} blocks\nviewer: {}  (Ctrl+C to stop)", name, grid.size[0], grid.size[1], grid.size[2], grid.block_count(), v.url);
@@ -214,6 +225,16 @@ fn main() -> Result<()> {
             loop {
                 std::thread::sleep(std::time::Duration::from_secs(3600));
             }
+        }
+        Cmd::List { out, n } => {
+            let all = store::list(&out);
+            if all.is_empty() {
+                println!("no builds in {}", out.display());
+            }
+            for (d, m) in all.iter().take(n) {
+                println!("{}", store::describe(d, m));
+            }
+            Ok(())
         }
         Cmd::Serve => schemforge::mcp::serve(),
         Cmd::Guide => {
