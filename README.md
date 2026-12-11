@@ -82,3 +82,11 @@ With a reference image, `--visual-rounds N` (default 1; `/visual N` in the demo)
 ### Shape primitives for references
 
 `arch` (`style`: round / pointed / stepped), `spire` (`jag`, `curve`, `leanX/leanZ`), `terrain` (hills, plateaus, ridges, craters with a grass top layer), `stairs` (filled staircase runs) and `ragged` tops on `box`/`walls`. See `schemforge guide`.
+
+### Preview renderer
+
+`<build>.png` is a textured isometric render that looks like the game: real block textures, biome-tinted grass/leaves/water, stairs/slabs/fences/walls/panes/doors/carpets/plants as proper shapes, ambient occlusion and a soft sun shadow. Textures are read at runtime from your own Minecraft client jar (auto-detected under PrismLauncher / `.minecraft`; override with `SCHEMFORGE_TEXTURES=/path/to/client.jar`) and are never bundled. Without a jar it falls back to flat colours.
+
+### Proportion checks
+
+Besides floating blocks and unknown ids, the repair loop flags plan-level size problems: hairline arches (thickness < 2), arches that are small next to the spires around them, and many identical stamped spires/arches.

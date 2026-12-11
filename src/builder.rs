@@ -40,6 +40,7 @@ pub fn build_with(plan: Plan, limits: Limits, allowed: Option<&crate::catalog::B
     let Some(grid) = world.into_grid() else { bail!("plan produced no blocks (check op types and block names)") };
     let mut report = validate(&grid);
     report.warnings.extend(crate::catalog::check_blocks(&grid, allowed));
+    report.warnings.extend(crate::plancheck::check(&plan));
     Ok(Built { plan, grid, truncated, report })
 }
 

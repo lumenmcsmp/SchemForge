@@ -88,14 +88,17 @@ pub fn render(g: &Grid, s: i32) -> RgbImage {
 }
 
 pub fn render_png(g: &Grid) -> anyhow::Result<Vec<u8>> {
-    render_png_sized(g, 640).map(|(b, _)| b)
+    render_png_sized(g, 1400).map(|(b, _)| b)
 }
 
 /// Like [`render_png`] with a target size for the longest axis; also returns the (width, height).
 pub fn render_png_sized(g: &Grid, target: i32) -> anyhow::Result<(Vec<u8>, (u32, u32))> {
-    let longest = g.size[0].max(g.size[2]).max(g.size[1]) as i32;
-    let s = (target / longest.max(1)).clamp(3, 12);
-    let img = render(g, s);
+    let img = if crate::render3d::available() {
+        crate::render3d::render(g, crate::render3d::scale_for(g, target))
+    } else {
+        let longest = g.size[0].max(g.size[2]).max(g.size[1]) as i32;
+        render(g, (target / longest.max(1)).clamp(3, 12))
+    };
     let mut out = std::io::Cursor::new(Vec::new());
     img.write_to(&mut out, image::ImageFormat::Png)?;
     Ok((out.into_inner(), (img.width(), img.height())))

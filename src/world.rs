@@ -403,10 +403,10 @@ impl World {
     fn stairs(&mut self, plan: &Plan, op: &Op, spec: &Spec) {
         let dir = op.facing.as_deref().unwrap_or("south").trim().to_ascii_lowercase();
         let (dx, dz, face, side) = match dir.as_str() {
-            "north" => (0, -1, "south", (1, 0)),
-            "east" => (1, 0, "west", (0, 1)),
-            "west" => (-1, 0, "east", (0, 1)),
-            _ => (0, 1, "north", (1, 0)),
+            "north" => (0, -1, "north", (1, 0)),
+            "east" => (1, 0, "east", (0, 1)),
+            "west" => (-1, 0, "west", (0, 1)),
+            _ => (0, 1, "south", (1, 0)),
         };
         let fill = op.top_block.as_deref().and_then(|b| plan.resolve(b));
         let width = op.width.max(1);
@@ -418,7 +418,11 @@ impl World {
                 self.put(x, y, z, &with_props(&state, &format!("facing={face}")));
                 let under = match &fill {
                     Some(f) => f.clone(),
-                    None => spec.map(|s| s.replace("_stairs", "")),
+                    None => spec.map(|s| {
+                        let base = s.replace("_stairs", "");
+                        let plural = format!("{base}s");
+                        if crate::catalog::is_known(&base) || !crate::catalog::is_known(&plural) { base } else { plural }
+                    }),
                 };
                 for yy in op.y..y {
                     self.put_spec(x, yy, z, &under);
@@ -729,7 +733,7 @@ mod tests {
         let w = World::compile(&plan(r#"{"ops":[{"type":"stairs","block":"stone_stairs","x":0,"y":0,"z":0,"facing":"north","height":4,"width":3}]}"#), Limits::default());
         let g = w.into_grid().unwrap();
         assert_eq!(g.size[1], 4);
-        assert!(g.palette.iter().any(|s| s.contains("stone_stairs") && s.contains("facing=south")));
+        assert!(g.palette.iter().any(|s| s.contains("stone_stairs") && s.contains("facing=north")));
         assert!(g.materials().iter().any(|(b, _)| b == "minecraft:stone"));
         // jagged spire differs from smooth, same seed is stable; arch styles differ
         let smooth = r#"{"type":"spire","block":"stone","x":0,"y":0,"z":0,"radius":5,"height":20}"#;
