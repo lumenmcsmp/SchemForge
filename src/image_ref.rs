@@ -61,6 +61,17 @@ pub fn load(path: &Path) -> Result<ImageData> {
     })
 }
 
+/// Wraps already-encoded PNG bytes (e.g. a preview render) as an image attachment.
+pub fn from_png(bytes: &[u8], label: &str, width: u32, height: u32) -> ImageData {
+    ImageData {
+        path: PathBuf::from(label),
+        media_type: "image/png",
+        b64: base64::engine::general_purpose::STANDARD.encode(bytes),
+        width,
+        height,
+    }
+}
+
 /// Anthropic content blocks for images (shared by the API and Claude Code stream-json input).
 pub fn content_blocks(images: &[ImageData]) -> Vec<serde_json::Value> {
     images

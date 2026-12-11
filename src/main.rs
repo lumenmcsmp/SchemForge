@@ -78,6 +78,9 @@ struct SourceOpts {
     /// Extra passes where compiler warnings are fed back to Claude (0 = off).
     #[arg(long, default_value_t = 2)]
     repair_rounds: usize,
+    /// With a reference image: rounds where the model compares a render of its build to the reference and revises.
+    #[arg(long, default_value_t = 1)]
+    visual_rounds: usize,
 }
 
 impl SourceOpts {
@@ -188,6 +191,7 @@ fn main() -> Result<()> {
             terrain: s.terrain()?,
             out,
             rounds: s.repair_rounds,
+            visual_rounds: s.visual_rounds,
             max_blocks,
             seed: 1,
             view_port: port,
@@ -212,9 +216,10 @@ fn main() -> Result<()> {
             }
             let context = schemforge::brief::context(&terrain, blocks.as_ref(), &backend.images);
             ctrlc::set_handler(schemforge::cancel::request)?;
-            let mut ask = |m: &schemforge::repair::Messages| {
+            let visual = if backend.images.is_empty() { 0 } else { s.visual_rounds };
+            let mut ask = |m: &schemforge::repair::Messages, x: &[schemforge::image_ref::ImageData]| {
                 let mut n = 0usize;
-                let r = backend.ask(m, |t| {
+                let r = backend.ask(m, x, |t| {
                     n += t.matches("\"type\"").count();
                     eprint!("\r  planning… {n} ops");
                     let _ = std::io::stderr().flush();
@@ -224,7 +229,7 @@ fn main() -> Result<()> {
             };
             let limits = Limits { max_blocks: o.max_blocks, ..Limits::default() };
             let res = schemforge::repair::run(
-                &prompt, &context, o.max_blocks, s.repair_rounds, limits, blocks.as_ref(), &mut ask, &mut |l| eprintln!("{l}"),
+                &prompt, &context, o.max_blocks, s.repair_rounds, visual, limits, blocks.as_ref(), &mut ask, &mut |l| eprintln!("{l}"),
             );
             let (built, text) = match res {
                 Err(e) if schemforge::cancel::is_cancel(&e) => {

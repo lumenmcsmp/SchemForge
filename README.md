@@ -74,3 +74,7 @@ Flags floating blocks and pop-off placements (standing/hanging lanterns, torches
 
 ## Roadmap
 Block entities (chests/signs), terrain-aware anchoring from a world/region file (scan → ground-snapping foundations), eval harness/scorer, more primitives (stairs, arches, spiral stairs).
+
+### Visual rounds
+
+With a reference image, `--visual-rounds N` (default 1; `/visual N` in the demo) renders the build, shows the model that render next to the reference and asks for a corrected plan. A revision is kept only if it doesn't truncate the build or add many warnings.

@@ -26,6 +26,7 @@ pub struct Demo {
     pub terrain: Terrain,
     pub out: PathBuf,
     pub rounds: usize,
+    pub visual_rounds: usize,
     pub max_blocks: usize,
     pub seed: u32,
     pub view_port: u16,
@@ -43,6 +44,7 @@ const HELP: &str = "\
   /seed <n>           re-roll the simulated terrain
   /map                show the terrain map the model sees
   /rounds <n>         repair rounds (0 = off)
+  /visual <n>         visual compare-to-reference rounds (needs /image; 0 = off)
   /list               your saved builds (newest first) in the output folder
   /image <path>       attach a reference image to future builds (/image clear, /image to list)
   /blocks <spec>      fix the block set, e.g. /blocks deepslate, waxed copper  (/blocks auto = detect from prompt)
@@ -91,11 +93,12 @@ impl Demo {
             println!("  reference: {}", self.backend.images.iter().map(|i| i.path.display().to_string()).collect::<Vec<_>>().join(", "));
         }
         let context = crate::brief::context(&self.terrain, blocks.as_ref(), &self.backend.images);
+        let visual = if self.backend.images.is_empty() { 0 } else { self.visual_rounds };
         let backend = &mut self.backend;
-        let mut ask = |m: &crate::repair::Messages| {
+        let mut ask = |m: &crate::repair::Messages, x: &[crate::image_ref::ImageData]| {
             let start = Instant::now();
             let mut n = 0usize;
-            let r = backend.ask(m, |t| {
+            let r = backend.ask(m, x, |t| {
                 n += t.matches("\"type\"").count();
                 let ops = if n > 0 { format!(", {n} ops") } else { String::new() };
                 eprint!("\r  designing… {}s{ops}  (/stop to cancel)   ", start.elapsed().as_secs());
@@ -104,7 +107,7 @@ impl Demo {
             eprint!("\r{:60}\r", "");
             r
         };
-        let result = crate::repair::run(prompt, &context, self.max_blocks, self.rounds, limits, blocks.as_ref(), &mut ask, &mut |l| println!("  {l}"));
+        let result = crate::repair::run(prompt, &context, self.max_blocks, self.rounds, visual, limits, blocks.as_ref(), &mut ask, &mut |l| println!("  {l}"));
         let used = self.backend.usage.since(before);
         let (built, text) = match result {
             Ok(r) => r,
@@ -267,6 +270,10 @@ impl Demo {
                         }
                     }
                     Err(_) => println!("usage: /seed <number>"),
+                },
+                "/visual" => match arg.parse() {
+                    Ok(n) => self.visual_rounds = n,
+                    Err(_) => println!("usage: /visual <n>"),
                 },
                 "/rounds" => match arg.parse() {
                     Ok(n) => self.rounds = n,

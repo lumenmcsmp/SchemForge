@@ -55,10 +55,10 @@ impl Backend {
 
     /// Sends the conversation. `progress` is called with streamed text (possibly empty) several times a second,
     /// so callers can render a live timer. Returns `Err(Cancelled)` if [`cancel::request`] fires.
-    pub fn ask(&mut self, msgs: &Messages, mut progress: impl FnMut(&str)) -> Result<String> {
+    pub fn ask(&mut self, msgs: &Messages, extra: &[ImageData], mut progress: impl FnMut(&str)) -> Result<String> {
         let (text, usage) = match &mut self.kind {
-            Kind::Api(c) => c.complete(msgs, &self.images, |t| progress(t))?,
-            Kind::ClaudeCode { model, attach, session } => claude_code(model.as_deref(), attach, session, msgs, &self.images, &mut progress)?,
+            Kind::Api(c) => c.complete(msgs, &self.images, extra, |t| progress(t))?,
+            Kind::ClaudeCode { model, attach, session } => claude_code(model.as_deref(), attach, session, msgs, &self.images, extra, &mut progress)?,
         };
         self.usage.add(usage);
         Ok(text)
@@ -82,6 +82,7 @@ fn claude_code(
     session: &mut Option<String>,
     msgs: &Messages,
     images: &[ImageData],
+    extra: &[ImageData],
     progress: &mut dyn FnMut(&str),
 ) -> Result<(String, Usage)> {
     let mut cmd = Command::new("claude");
@@ -121,6 +122,7 @@ fn claude_code(
         .spawn()
         .context("starting `claude` (is Claude Code installed and on PATH?)")?;
     let mut content = if send_images { crate::image_ref::content_blocks(images) } else { Vec::new() };
+    content.extend(crate::image_ref::content_blocks(extra));
     content.push(serde_json::json!({"type": "text", "text": prompt}));
     let line = serde_json::json!({"type": "user", "message": {"role": "user", "content": content}}).to_string() + "\n";
     let mut stdin = child.stdin.take().unwrap();
