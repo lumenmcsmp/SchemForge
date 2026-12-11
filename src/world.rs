@@ -157,7 +157,13 @@ impl World {
             "lean_to_roof" => return self.lean_to_roof(plan, op),
             _ => {}
         }
-        let Some(spec) = op.block.as_deref().and_then(|b| plan.resolve(b)) else { return };
+        let Some(spec) = op.block.as_deref().and_then(|b| plan.resolve(b)).or_else(|| {
+            // `erode` removes blocks and needs no material.
+            (op.kind.eq_ignore_ascii_case("scatter") && op.mode.as_deref().is_some_and(|m| m.eq_ignore_ascii_case("erode")))
+                .then(|| Spec::One("minecraft:air".into()))
+        }) else {
+            return;
+        };
         match op.kind.to_ascii_lowercase().as_str() {
             "set" => self.put_spec(op.x, op.y, op.z, &spec),
             "box" => self.fill_box(op, false, &spec),
@@ -167,6 +173,9 @@ impl World {
             "line" => self.line(op, &spec),
             "cylinder" => self.cylinder(op, &spec),
             "sphere" => self.sphere(op, &spec),
+            "arch" => self.arch(op, &spec),
+            "spire" => self.spire(op, &spec),
+            "scatter" => self.scatter(op, &spec),
             _ => {}
         }
     }
@@ -253,6 +262,100 @@ impl World {
                         self.put_spec(op.x + dx, op.y + dy, op.z + dz, spec);
                     }
                 }
+            }
+        }
+    }
+
+    /// Elliptical arch between two feet on the same y. Span along the longer of x/z; `height` = rise
+    /// (default half the span → semicircle), `thickness` = ring thickness, `width` = blocks perpendicular.
+    fn arch(&mut self, op: &Op, spec: &Spec) {
+        let along_x = (op.x2 - op.x1).abs() >= (op.z2 - op.z1).abs();
+        let (a, b) = if along_x { minmax(op.x1, op.x2) } else { minmax(op.z1, op.z2) };
+        let perp0 = if along_x { op.z1 } else { op.x1 };
+        let width = op.width.max(1);
+        let half = (b - a) as f64 / 2.0 + 0.5;
+        let centre = (a + b) as f64 / 2.0;
+        let rise = if op.height > 0 { op.height as f64 } else { half };
+        let th = op.thickness.max(1) as f64;
+        let (ih, ir) = ((half - th).max(0.0), (rise - th).max(0.0));
+        for u in a..=b {
+            let du = u as f64 - centre;
+            for v in 0..=(rise.ceil() as i32 + 1) {
+                let outer = (du / half).powi(2) + (v as f64 / rise).powi(2) <= 1.0;
+                let inner = ih > 0.0 && ir > 0.0 && (du / ih).powi(2) + (v as f64 / ir).powi(2) < 1.0;
+                if outer && !inner {
+                    for w in 0..width {
+                        let (x, z) = if along_x { (u, perp0 + w) } else { (perp0 + w, u) };
+                        self.put_spec(x, op.y1 + v, z, spec);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Tapered tower: cross-section shrinks linearly from `radius` (base) to `radius2` (top), square or `round`.
+    fn spire(&mut self, op: &Op, spec: &Spec) {
+        let (r0, r1) = (op.radius.max(1) as f64, op.radius2.max(0) as f64);
+        let h = op.height.clamp(1, self.limits.bound * 2);
+        let inside = |dx: i32, dz: i32, r: f64| {
+            if op.round {
+                (dx * dx + dz * dz) as f64 <= (r + 0.35).powi(2)
+            } else {
+                dx.abs() as f64 <= r && dz.abs() as f64 <= r
+            }
+        };
+        for dy in 0..h {
+            let t = if h > 1 { dy as f64 / (h - 1) as f64 } else { 0.0 };
+            let r = r0 + (r1 - r0) * t;
+            let reach = r.ceil() as i32 + 1;
+            for dx in -reach..=reach {
+                for dz in -reach..=reach {
+                    if !inside(dx, dz, r) || (op.hollow && inside(dx, dz, r - 1.0) && dy > 0 && dy < h - 1) {
+                        continue;
+                    }
+                    self.put_spec(op.x + dx, op.y + dy, op.z + dz, spec);
+                }
+            }
+        }
+    }
+
+    /// Seeded random per-cell operation inside a box: `place` blocks on top of existing surfaces (rubble,
+    /// moss, flowers), `erode` exposed blocks away (weathering/ruins), or `replace` existing blocks (retexture).
+    fn scatter(&mut self, op: &Op, spec: &Spec) {
+        let (x0, x1) = minmax(op.x1, op.x2);
+        let (y0, y1) = minmax(op.y1, op.y2);
+        let (z0, z1) = minmax(op.z1, op.z2);
+        let density = op.density.clamp(0.0, 1.0);
+        let mode = op.mode.as_deref().unwrap_or("place").to_ascii_lowercase();
+        let mut hits: Vec<(i32, i32, i32)> = Vec::new();
+        for y in self.range(y0, y1) {
+            for x in self.range(x0, x1) {
+                for z in self.range(z0, z1) {
+                    if crate::mix::unit_hash(op.seed, x, y, z) >= density {
+                        continue;
+                    }
+                    let here = self.cells.contains_key(&(x, y, z));
+                    let ok = match mode.as_str() {
+                        "erode" => {
+                            here && [(1, 0, 0), (-1, 0, 0), (0, 1, 0), (0, -1, 0), (0, 0, 1), (0, 0, -1)]
+                                .iter()
+                                .any(|(dx, dy, dz)| !self.cells.contains_key(&(x + dx, y + dy, z + dz)))
+                        }
+                        "replace" => here,
+                        _ => !here && self.cells.contains_key(&(x, y - 1, z)),
+                    };
+                    if ok {
+                        hits.push((x, y, z));
+                    }
+                }
+            }
+        }
+        // Applied after the scan so one scatter never cascades into itself.
+        for (x, y, z) in hits {
+            if mode == "erode" {
+                self.cells.remove(&(x, y, z));
+            } else {
+                self.put_spec(x, y, z, spec);
             }
         }
     }
@@ -482,6 +585,26 @@ mod tests {
         assert!(mats.iter().any(|(b, _)| b == "minecraft:dark_oak_stairs"));
         assert!(mats.iter().any(|(b, _)| b == "minecraft:spruce_planks"));
         assert!(g.palette.iter().any(|s| s.contains("facing=south")));
+    }
+
+    #[test]
+    fn arch_spire_scatter() {
+        let p = plan(
+            r#"{"ops":[
+              {"type":"arch","block":"stone","x1":0,"y1":3,"z1":0,"x2":8,"y2":3,"z2":0,"thickness":2,"width":2},
+              {"type":"spire","block":"deepslate","x":20,"y":0,"z":0,"radius":4,"radius2":0,"height":12},
+              {"type":"box","block":"stone","x1":30,"y1":0,"z1":0,"x2":34,"y2":4,"z2":4},
+              {"type":"scatter","mode":"erode","x1":30,"y1":0,"z1":0,"x2":34,"y2":4,"z2":4,"density":0.5,"seed":7}]}"#,
+        );
+        let w = World::compile(&p, Limits::default());
+        let g = w.into_grid().unwrap();
+        let spire_top = (0..g.size[0]).any(|x| (0..g.size[2]).any(|z| g.at(x, g.size[1] - 1, z) != 0));
+        assert!(spire_top);
+        let mats = g.materials();
+        let stone = mats.iter().find(|m| m.0 == "minecraft:stone").unwrap().1;
+        assert!(stone > 20 && stone < 125 + 40, "arch + eroded box, got {stone}");
+        let w2 = World::compile(&p, Limits::default());
+        assert_eq!(w2.len(), g.block_count(), "scatter is deterministic");
     }
 
     #[test]

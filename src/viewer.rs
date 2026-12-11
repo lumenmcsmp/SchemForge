@@ -114,9 +114,17 @@ fn respond(mut c: TcpStream, status: &str, ctype: &str, body: &[u8]) -> std::io:
 }
 
 fn handle(mut c: TcpStream, st: &Mutex<(u64, String)>) -> std::io::Result<()> {
-    let mut buf = [0u8; 2048];
-    let n = c.read(&mut buf)?;
-    let req = String::from_utf8_lossy(&buf[..n]);
+    // Read the whole request head first; closing with unread bytes would reset the connection.
+    let mut head = Vec::new();
+    let mut buf = [0u8; 1024];
+    while !head.windows(4).any(|w| w == b"\r\n\r\n") && head.len() < 16 * 1024 {
+        let n = c.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        head.extend_from_slice(&buf[..n]);
+    }
+    let req = String::from_utf8_lossy(&head);
     let path = req.split_whitespace().nth(1).unwrap_or("/");
     match path.split('?').next().unwrap_or("/") {
         // Inline the current model so the first frame doesn't wait for the poll round-trip.

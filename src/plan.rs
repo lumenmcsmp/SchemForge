@@ -33,8 +33,19 @@ pub struct Op {
     pub y: i32,
     pub z: i32,
     pub radius: i32,
+    /// `spire`: radius at the top (default 0 = point).
+    pub radius2: i32,
     pub height: i32,
     pub hollow: bool,
+    /// `arch`: ring thickness (default 1) and extent perpendicular to the span (default 1).
+    pub thickness: i32,
+    pub width: i32,
+    /// `spire`: round instead of square cross-section.
+    pub round: bool,
+    /// `scatter`: probability 0..1 per cell, RNG seed, and mode `place` (default) | `erode` | `replace`.
+    pub density: f32,
+    pub seed: u32,
+    pub mode: Option<String>,
     pub axis: Option<String>,
     pub facing: Option<String>,
     pub stair_block: Option<String>,

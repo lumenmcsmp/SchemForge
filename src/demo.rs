@@ -13,6 +13,8 @@ use anyhow::Result;
 use crate::backend::Backend;
 use crate::builder::{self, Built, Format};
 use crate::cancel;
+use crate::catalog::BlockSet;
+use crate::image_ref;
 use crate::store;
 use crate::export::DEFAULT_DATA_VERSION;
 use crate::terrain::{Scan, Terrain};
@@ -28,6 +30,8 @@ pub struct Demo {
     pub seed: u32,
     pub view_port: u16,
     pub open_view: bool,
+    /// Explicit block-set spec (`/blocks …` or `--blocks`); otherwise one is detected in the prompt.
+    pub blocks_spec: Option<String>,
 }
 
 const HELP: &str = "\
@@ -40,6 +44,8 @@ const HELP: &str = "\
   /map                show the terrain map the model sees
   /rounds <n>         repair rounds (0 = off)
   /list               your saved builds (newest first) in the output folder
+  /image <path>       attach a reference image to future builds (/image clear, /image to list)
+  /blocks <spec>      fix the block set, e.g. /blocks deepslate, waxed copper  (/blocks auto = detect from prompt)
   /usage              tokens (and cost, when known) used this session
   /last               re-show the last build (materials + preview)
   /quit               leave  (also: quit, exit, /q, Ctrl+D; Ctrl+C at the prompt)";
@@ -74,7 +80,17 @@ impl Demo {
         let t0 = Instant::now();
         let before = self.backend.usage;
         let limits = Limits { max_blocks: self.max_blocks, ..Limits::default() };
-        let context = self.terrain.describe();
+        let blocks = match &self.blocks_spec {
+            Some(spec) => Some(BlockSet::from_spec(spec)).filter(|b| !b.ids.is_empty()),
+            None => BlockSet::from_prompt(prompt),
+        };
+        if let Some(b) = &blocks {
+            println!("  block set: {}", b.summary());
+        }
+        if !self.backend.images.is_empty() {
+            println!("  reference: {}", self.backend.images.iter().map(|i| i.path.display().to_string()).collect::<Vec<_>>().join(", "));
+        }
+        let context = crate::brief::context(&self.terrain, blocks.as_ref(), &self.backend.images);
         let backend = &mut self.backend;
         let mut ask = |m: &crate::repair::Messages| {
             let start = Instant::now();
@@ -88,7 +104,7 @@ impl Demo {
             eprint!("\r{:60}\r", "");
             r
         };
-        let result = crate::repair::run(prompt, &context, self.max_blocks, self.rounds, limits, &mut ask, &mut |l| println!("  {l}"));
+        let result = crate::repair::run(prompt, &context, self.max_blocks, self.rounds, limits, blocks.as_ref(), &mut ask, &mut |l| println!("  {l}"));
         let used = self.backend.usage.since(before);
         let (built, text) = match result {
             Ok(r) => r,
@@ -192,6 +208,42 @@ impl Demo {
             match cmd {
                 "/help" | "/?" => println!("{HELP}"),
                 "/view" => self.start_viewer(&mut viewer, &last),
+                "/image" | "/images" => match arg {
+                    "" => {
+                        if self.backend.images.is_empty() {
+                            println!("no reference image; usage: /image <path>  (drag a file into the terminal)");
+                        }
+                        for i in &self.backend.images {
+                            println!("  {} ({}x{})", i.path.display(), i.width, i.height);
+                        }
+                    }
+                    "clear" | "none" | "off" => {
+                        self.backend.images.clear();
+                        println!("reference images cleared");
+                    }
+                    path => match image_ref::load(&image_ref::clean_path(path)) {
+                        Ok(img) => {
+                            println!("attached {} ({}x{} → sent as {})", img.path.display(), img.width, img.height, img.media_type);
+                            self.backend.images.push(img);
+                        }
+                        Err(e) => println!("  {e:#}"),
+                    },
+                },
+                "/blocks" => match arg {
+                    "" => match &self.blocks_spec {
+                        Some(s) => println!("block set fixed to: {}", BlockSet::from_spec(s).summary()),
+                        None => println!("auto: detected from the prompt (\"using … deepslate and waxed copper\"); or /blocks <spec>"),
+                    },
+                    "auto" | "clear" | "off" => {
+                        self.blocks_spec = None;
+                        println!("block set: auto-detect from the prompt");
+                    }
+                    spec => {
+                        let b = BlockSet::from_spec(spec);
+                        println!("block set: {}", b.summary());
+                        self.blocks_spec = (!b.ids.is_empty()).then(|| spec.to_string());
+                    }
+                },
                 "/list" => {
                     let all = store::list(&self.out);
                     if all.is_empty() {

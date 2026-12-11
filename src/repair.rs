@@ -38,6 +38,7 @@ pub fn run(
     max_blocks: usize,
     rounds: usize,
     limits: Limits,
+    allowed: Option<&crate::catalog::BlockSet>,
     ask: &mut dyn FnMut(&Messages) -> Result<String>,
     log: &mut dyn FnMut(&str),
 ) -> Result<(Built, String)> {
@@ -46,7 +47,7 @@ pub fn run(
         format!("Build request: {prompt}\n{context}\nBlock budget: at most {max_blocks} blocks. Reply with the JSON plan only."),
     )];
     let mut text = ask(&msgs)?; // a cancel here propagates: nothing to keep yet
-    let mut best = builder::build(Plan::from_text(&text)?, limits)?;
+    let mut best = builder::build_with(Plan::from_text(&text)?, limits, allowed)?;
     let mut best_text = text.clone();
     for round in 1..=rounds {
         if issues(&best).is_empty() {
@@ -65,7 +66,7 @@ pub fn run(
             Err(e) => return Err(e),
         };
         // A malformed or empty repair must never replace a working build.
-        match Plan::from_text(&text).and_then(|p| builder::build(p, limits)) {
+        match Plan::from_text(&text).and_then(|p| builder::build_with(p, limits, allowed)) {
             Ok(b) if score(&b) < score(&best) => {
                 best = b;
                 best_text = text.clone();
@@ -99,7 +100,7 @@ mod tests {
             }
             Ok(if calls == 1 { BAD } else { GOOD }.to_string())
         };
-        let (b, text) = run("x", "", 1000, 2, Limits::default(), &mut ask, &mut |_| {}).unwrap();
+        let (b, text) = run("x", "", 1000, 2, Limits::default(), None, &mut ask, &mut |_| {}).unwrap();
         assert_eq!(calls, 2, "stops once clean");
         assert!(issues(&b).is_empty());
         assert!(text.contains("line"));
@@ -113,7 +114,7 @@ mod tests {
             calls += 1;
             Ok(if calls == 1 { BAD.to_string() } else { "not json".to_string() })
         };
-        let (b, _) = run("x", "", 1000, 2, Limits::default(), &mut ask, &mut |_| {}).unwrap();
+        let (b, _) = run("x", "", 1000, 2, Limits::default(), None, &mut ask, &mut |_| {}).unwrap();
         assert_eq!(b.report.floating_blocks, 1);
         assert_eq!(calls, 3);
     }

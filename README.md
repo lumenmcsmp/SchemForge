@@ -47,6 +47,16 @@ out/
 ```
 `schemforge list` (or `/list` in the demo) shows saved builds; `schemforge view out/latest` opens one.
 
+## Reference images + block sets
+```bash
+schemforge generate "generate from this reference, using the broad set of deepslate and waxed copper" --image ref.png
+schemforge demo --image ref.png        # or in the prompt: /image ~/Pictures/ref.png, /blocks deepslate, waxed copper
+```
+- **Images** are downscaled to ≤1568px and sent with the first message (API content blocks, or Claude Code stream-json). `/image clear` removes them.
+- **Block sets** are detected from phrases like "using …", "made of …", "out of …" (or fixed with `--blocks` / `/blocks`) and resolved against the real block registry of the game version (`src/blocks.txt`, extracted from the 26.3 client jar): "waxed copper" → every `waxed_*copper*` id, "deepslate" → every deepslate id (ores excluded). The model gets the exact allowed id list.
+- **Checks** feed the repair loop: unknown block ids (with "did you mean"), and structural blocks outside the requested set (natural accents like grass/vines/dirt are exempt).
+- New primitives for organic/ruined builds: `arch`, `spire` (tapered towers), `scatter` (`place` rubble/moss, `erode` weathering, `replace` retexture).
+
 ## Viewer
 Colour-only (no textures, so no Minecraft assets are needed) but shapes are approximated: stairs, slabs, fences/lanterns, carpets, plants, translucent glass. Unlike [schematicwebviewer](https://github.com/enginehub/schematicwebviewer) it does not render real textures or models.
 

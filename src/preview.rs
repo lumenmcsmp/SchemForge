@@ -10,7 +10,8 @@ fn hash(s: &str) -> u32 {
 
 pub fn color(base: &str) -> [u8; 3] {
     let n = base.strip_prefix("minecraft:").unwrap_or(base);
-    let table: [(&str, [u8; 3]); 40] = [
+    let table: &[(&str, [u8; 3])] = &[
+        ("oxidized", [82, 162, 132]), ("weathered", [108, 153, 110]), ("exposed", [161, 125, 103]), ("copper", [192, 107, 79]),
         ("deepslate", [70, 70, 78]), ("blackstone", [48, 43, 50]), ("mossy", [96, 120, 80]), ("cobblestone", [125, 125, 125]),
         ("stone_brick", [118, 118, 118]), ("andesite", [135, 135, 135]), ("diorite", [190, 190, 190]),
         ("granite", [150, 100, 85]), ("calcite", [225, 224, 220]), ("stone", [128, 128, 128]), ("dark_oak", [66, 43, 20]),
@@ -25,7 +26,7 @@ pub fn color(base: &str) -> [u8; 3] {
     ];
     for (k, c) in table {
         if n.contains(k) {
-            return c;
+            return *c;
         }
     }
     let h = hash(n);

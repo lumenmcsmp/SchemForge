@@ -21,8 +21,20 @@ pub struct Client {
 impl Client {
     /// Streams a reply, calling `on_text` with each delta (and with "" on idle ticks). Cancellable: dropping the
     /// connection makes the API stop generating. Returns the text and token usage.
-    pub fn complete(&self, msgs: &[(&str, String)], mut on_text: impl FnMut(&str)) -> Result<(String, Usage)> {
-        let messages: Vec<Value> = msgs.iter().map(|(r, c)| json!({"role": r, "content": c})).collect();
+    pub fn complete(&self, msgs: &[(&str, String)], images: &[crate::image_ref::ImageData], mut on_text: impl FnMut(&str)) -> Result<(String, Usage)> {
+        let messages: Vec<Value> = msgs
+            .iter()
+            .enumerate()
+            .map(|(i, (r, c))| {
+                if i == 0 && !images.is_empty() {
+                    let mut blocks = crate::image_ref::content_blocks(images);
+                    blocks.push(json!({"type": "text", "text": c}));
+                    json!({"role": r, "content": blocks})
+                } else {
+                    json!({"role": r, "content": c})
+                }
+            })
+            .collect();
         let body = json!({
             "model": self.model,
             "max_tokens": self.max_tokens,

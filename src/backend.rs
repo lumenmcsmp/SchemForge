@@ -12,6 +12,7 @@ use serde_json::Value;
 
 use crate::cancel::{self, Cancelled};
 use crate::claude::{Client, GUIDE};
+use crate::image_ref::ImageData;
 use crate::repair::Messages;
 use crate::usage::Usage;
 
@@ -32,13 +33,15 @@ pub enum Kind {
 
 pub struct Backend {
     pub kind: Kind,
+    /// Reference images attached to the first message of every build.
+    pub images: Vec<ImageData>,
     /// Cumulative usage of every completed request made through this backend.
     pub usage: Usage,
 }
 
 impl Backend {
     pub fn new(kind: Kind) -> Backend {
-        Backend { kind, usage: Usage::default() }
+        Backend { kind, images: Vec::new(), usage: Usage::default() }
     }
 
     pub fn describe(&self) -> String {
@@ -54,8 +57,8 @@ impl Backend {
     /// so callers can render a live timer. Returns `Err(Cancelled)` if [`cancel::request`] fires.
     pub fn ask(&mut self, msgs: &Messages, mut progress: impl FnMut(&str)) -> Result<String> {
         let (text, usage) = match &mut self.kind {
-            Kind::Api(c) => c.complete(msgs, |t| progress(t))?,
-            Kind::ClaudeCode { model, attach, session } => claude_code(model.as_deref(), attach, session, msgs, &mut progress)?,
+            Kind::Api(c) => c.complete(msgs, &self.images, |t| progress(t))?,
+            Kind::ClaudeCode { model, attach, session } => claude_code(model.as_deref(), attach, session, msgs, &self.images, &mut progress)?,
         };
         self.usage.add(usage);
         Ok(text)
@@ -78,16 +81,21 @@ fn claude_code(
     attach: &Attach,
     session: &mut Option<String>,
     msgs: &Messages,
+    images: &[ImageData],
     progress: &mut dyn FnMut(&str),
 ) -> Result<(String, Usage)> {
     let mut cmd = Command::new("claude");
-    cmd.args(["-p", "--output-format", "json", "--tools", ""]);
+    // stream-json in/out so images can be sent as content blocks; the final `result` line has text + usage.
+    cmd.args(["-p", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose", "--tools", ""]);
     if let Some(m) = model {
         cmd.args(["--model", m]);
     }
+    // Images ride along only when the model sees the first message: fresh runs, or the first call of an attached run.
+    let mut send_images = false;
     let prompt = match (attach, session.as_deref()) {
         (Attach::No, _) => {
             cmd.args(["--no-session-persistence", "--strict-mcp-config", "--setting-sources", "", "--system-prompt", GUIDE]);
+            send_images = true;
             transcript(msgs)
         }
         // Later rounds of an attached run: continue the forked session with just the newest message.
@@ -97,10 +105,12 @@ fn claude_code(
         }
         (Attach::Latest, None) => {
             cmd.args(["--continue", "--fork-session", "--append-system-prompt", GUIDE]);
+            send_images = true;
             msgs[0].1.clone()
         }
         (Attach::Session(id), None) => {
             cmd.args(["--resume", id, "--fork-session", "--append-system-prompt", GUIDE]);
+            send_images = true;
             msgs[0].1.clone()
         }
     };
@@ -110,9 +120,12 @@ fn claude_code(
         .stderr(Stdio::piped())
         .spawn()
         .context("starting `claude` (is Claude Code installed and on PATH?)")?;
+    let mut content = if send_images { crate::image_ref::content_blocks(images) } else { Vec::new() };
+    content.push(serde_json::json!({"type": "text", "text": prompt}));
+    let line = serde_json::json!({"type": "user", "message": {"role": "user", "content": content}}).to_string() + "\n";
     let mut stdin = child.stdin.take().unwrap();
     thread::spawn(move || {
-        let _ = stdin.write_all(prompt.as_bytes());
+        let _ = stdin.write_all(line.as_bytes());
     });
     let mut so = child.stdout.take().unwrap();
     let mut se = child.stderr.take().unwrap();
@@ -153,7 +166,15 @@ fn claude_code(
 
 /// Extracts `(result text, session_id, usage)` from `claude -p --output-format json`.
 pub fn parse_output(raw: &str) -> Result<(String, Option<String>, Usage)> {
-    let v: Value = serde_json::from_str(raw.trim()).context("parsing claude output")?;
+    // stream-json: one object per line, the last `result` line is the answer; plain json: a single object.
+    let v: Value = raw
+        .lines()
+        .rev()
+        .filter_map(|l| serde_json::from_str::<Value>(l.trim()).ok())
+        .find(|v| v["type"] == "result")
+        .map(Ok)
+        .unwrap_or_else(|| serde_json::from_str(raw.trim()))
+        .context("parsing claude output")?;
     if v["is_error"].as_bool().unwrap_or(false) {
         bail!("claude reported an error: {}", v["result"].as_str().unwrap_or("unknown"));
     }

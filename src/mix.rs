@@ -107,6 +107,18 @@ impl Spec {
     }
 }
 
+/// Deterministic hash of a position and seed into [0, 1).
+pub fn unit_hash(seed: u32, x: i32, y: i32, z: i32) -> f32 {
+    let mut h = (seed as u64).wrapping_mul(0xD6E8_FEB8_6659_FD93)
+        ^ (x as i64 as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15)
+        ^ (y as i64 as u64).wrapping_mul(0xC2B2_AE3D_27D4_EB4F)
+        ^ (z as i64 as u64).wrapping_mul(0x1656_67B1_9E37_79F9);
+    h = (h ^ (h >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    h = (h ^ (h >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    h ^= h >> 31;
+    (h >> 40) as f32 / (1u64 << 24) as f32
+}
+
 pub fn one(s: &str) -> Spec {
     Spec::One(block::with_namespace(s))
 }

@@ -64,6 +64,12 @@ struct SourceOpts {
     /// Attach to a specific Claude Code session id (forked).
     #[arg(long, conflicts_with = "api")]
     session: Option<String>,
+    /// Reference image(s) for the build (repeatable). Downscaled to ≤1568px before sending.
+    #[arg(long, value_name = "FILE")]
+    image: Vec<PathBuf>,
+    /// Block set to build from, e.g. "deepslate, waxed copper" (otherwise detected from phrases like "using …" in the prompt).
+    #[arg(long)]
+    blocks: Option<String>,
     /// Terrain: `flat`, `demo` (simulated hills + river) or a path to a scan JSON.
     #[arg(long, default_value = "flat")]
     terrain: String,
@@ -76,6 +82,14 @@ struct SourceOpts {
 
 impl SourceOpts {
     fn backend(&self) -> Result<Backend> {
+        let mut b = self.backend_kind()?;
+        for p in &self.image {
+            b.images.push(schemforge::image_ref::load(p)?);
+        }
+        Ok(b)
+    }
+
+    fn backend_kind(&self) -> Result<Backend> {
         if self.api {
             let Ok(key) = std::env::var("ANTHROPIC_API_KEY") else { bail!("--api needs ANTHROPIC_API_KEY set") };
             return Ok(Backend::new(Kind::Api(claude::Client {
@@ -178,12 +192,25 @@ fn main() -> Result<()> {
             seed: 1,
             view_port: port,
             open_view: view,
+            blocks_spec: s.blocks.clone(),
         }
         .run(),
         Cmd::Generate { prompt, s, o } => {
             let mut backend = s.backend()?;
             let terrain = s.terrain()?;
+            let blocks = match &s.blocks {
+                Some(spec) => Some(schemforge::catalog::BlockSet::from_spec(spec)),
+                None => schemforge::catalog::BlockSet::from_prompt(&prompt),
+            }
+            .filter(|b| !b.ids.is_empty());
             eprintln!("backend: {} | terrain: {}  (Ctrl+C stops the model)", backend.describe(), terrain.label());
+            if let Some(b) = &blocks {
+                eprintln!("block set: {}", b.summary());
+            }
+            if !backend.images.is_empty() {
+                eprintln!("reference images: {}", backend.images.len());
+            }
+            let context = schemforge::brief::context(&terrain, blocks.as_ref(), &backend.images);
             ctrlc::set_handler(schemforge::cancel::request)?;
             let mut ask = |m: &schemforge::repair::Messages| {
                 let mut n = 0usize;
@@ -197,7 +224,7 @@ fn main() -> Result<()> {
             };
             let limits = Limits { max_blocks: o.max_blocks, ..Limits::default() };
             let res = schemforge::repair::run(
-                &prompt, &terrain.describe(), o.max_blocks, s.repair_rounds, limits, &mut ask, &mut |l| eprintln!("{l}"),
+                &prompt, &context, o.max_blocks, s.repair_rounds, limits, blocks.as_ref(), &mut ask, &mut |l| eprintln!("{l}"),
             );
             let (built, text) = match res {
                 Err(e) if schemforge::cancel::is_cancel(&e) => {

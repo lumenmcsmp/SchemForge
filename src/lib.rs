@@ -2,11 +2,14 @@
 
 pub mod backend;
 pub mod block;
+pub mod brief;
 pub mod builder;
 pub mod cancel;
+pub mod catalog;
 pub mod claude;
 pub mod demo;
 pub mod export;
+pub mod image_ref;
 pub mod import;
 pub mod mcp;
 pub mod mix;

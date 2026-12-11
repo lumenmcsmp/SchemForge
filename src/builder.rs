@@ -30,10 +30,16 @@ pub fn slug(name: &str) -> String {
 }
 
 pub fn build(plan: Plan, limits: Limits) -> Result<Built> {
+    build_with(plan, limits, None)
+}
+
+/// Like [`build`], additionally checking blocks against a user-requested block set.
+pub fn build_with(plan: Plan, limits: Limits, allowed: Option<&crate::catalog::BlockSet>) -> Result<Built> {
     let world = World::compile(&plan, limits);
     let truncated = world.truncated;
     let Some(grid) = world.into_grid() else { bail!("plan produced no blocks (check op types and block names)") };
-    let report = validate(&grid);
+    let mut report = validate(&grid);
+    report.warnings.extend(crate::catalog::check_blocks(&grid, allowed));
     Ok(Built { plan, grid, truncated, report })
 }
 
