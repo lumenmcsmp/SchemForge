@@ -1,0 +1,495 @@
+//! Compiles a [`Plan`] into a dense voxel [`Grid`].
+
+use rustc_hash::FxHashMap;
+
+use crate::block::{self, base_id, canonical, is_air, with_props};
+use crate::mix::Spec;
+use crate::plan::{Op, Plan};
+
+#[derive(Clone, Copy, Debug)]
+pub struct Limits {
+    pub max_blocks: usize,
+    /// Coordinates are clamped to `[-bound, bound]` on every axis.
+    pub bound: i32,
+}
+
+impl Default for Limits {
+    fn default() -> Self {
+        Limits { max_blocks: 500_000, bound: 256 }
+    }
+}
+
+/// Dense, palette-indexed block volume. Index order is `y * sx * sz + z * sx + x`.
+#[derive(Debug, Clone)]
+pub struct Grid {
+    pub origin: [i32; 3],
+    pub size: [usize; 3],
+    /// `palette[0]` is always `minecraft:air`.
+    pub palette: Vec<String>,
+    pub data: Vec<u32>,
+}
+
+impl Grid {
+    pub fn volume(&self) -> usize {
+        self.size[0] * self.size[1] * self.size[2]
+    }
+
+    pub fn block_count(&self) -> usize {
+        self.data.iter().filter(|&&i| i != 0).count()
+    }
+
+    pub fn at(&self, x: usize, y: usize, z: usize) -> u32 {
+        self.data[y * self.size[0] * self.size[2] + z * self.size[0] + x]
+    }
+
+    /// Material list by base block id, most used first.
+    pub fn materials(&self) -> Vec<(String, usize)> {
+        let mut per_state = vec![0usize; self.palette.len()];
+        for &i in &self.data {
+            per_state[i as usize] += 1;
+        }
+        let mut by_base: FxHashMap<&str, usize> = FxHashMap::default();
+        for (i, n) in per_state.iter().enumerate().skip(1) {
+            *by_base.entry(base_id(&self.palette[i])).or_default() += n;
+        }
+        let mut v: Vec<(String, usize)> = by_base.into_iter().map(|(k, n)| (k.to_string(), n)).collect();
+        v.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        v
+    }
+}
+
+pub struct World {
+    cells: FxHashMap<(i32, i32, i32), u32>,
+    names: Vec<String>,
+    air: Vec<bool>,
+    lookup: FxHashMap<String, u32>,
+    limits: Limits,
+    pub truncated: bool,
+}
+
+fn minmax(a: i32, b: i32) -> (i32, i32) {
+    (a.min(b), a.max(b))
+}
+
+impl World {
+    pub fn new(limits: Limits) -> Self {
+        World {
+            cells: FxHashMap::default(),
+            names: Vec::new(),
+            air: Vec::new(),
+            lookup: FxHashMap::default(),
+            limits,
+            truncated: false,
+        }
+    }
+
+    pub fn compile(plan: &Plan, limits: Limits) -> World {
+        let mut w = World::new(limits);
+        for op in &plan.ops {
+            w.apply(plan, op);
+        }
+        w
+    }
+
+    pub fn len(&self) -> usize {
+        self.cells.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.cells.is_empty()
+    }
+
+    fn intern(&mut self, s: &str) -> u32 {
+        if let Some(&id) = self.lookup.get(s) {
+            return id;
+        }
+        let canon = canonical(s);
+        let id = match self.lookup.get(&canon) {
+            Some(&id) => id,
+            None => {
+                let id = self.names.len() as u32;
+                self.air.push(is_air(&canon));
+                self.names.push(canon.clone());
+                self.lookup.insert(canon, id);
+                id
+            }
+        };
+        self.lookup.insert(s.to_string(), id);
+        id
+    }
+
+    fn inb(&self, x: i32, y: i32, z: i32) -> bool {
+        let b = self.limits.bound;
+        x.abs() <= b && y.abs() <= b && z.abs() <= b
+    }
+
+    pub fn put(&mut self, x: i32, y: i32, z: i32, state: &str) {
+        if !self.inb(x, y, z) {
+            return;
+        }
+        let id = self.intern(state);
+        let pos = (x, y, z);
+        if self.air[id as usize] {
+            self.cells.remove(&pos);
+            return;
+        }
+        if !self.cells.contains_key(&pos) && self.cells.len() >= self.limits.max_blocks {
+            self.truncated = true;
+            return;
+        }
+        self.cells.insert(pos, id);
+    }
+
+    fn put_spec(&mut self, x: i32, y: i32, z: i32, spec: &Spec) {
+        if self.inb(x, y, z) {
+            self.put(x, y, z, spec.pick(x, y, z));
+        }
+    }
+
+    fn range(&self, lo: i32, hi: i32) -> std::ops::RangeInclusive<i32> {
+        let b = self.limits.bound;
+        lo.max(-b)..=hi.min(b)
+    }
+
+    fn apply(&mut self, plan: &Plan, op: &Op) {
+        match op.kind.to_ascii_lowercase().as_str() {
+            "gable_roof" => return self.gable_roof(plan, op),
+            "lean_to_roof" => return self.lean_to_roof(plan, op),
+            _ => {}
+        }
+        let Some(spec) = op.block.as_deref().and_then(|b| plan.resolve(b)) else { return };
+        match op.kind.to_ascii_lowercase().as_str() {
+            "set" => self.put_spec(op.x, op.y, op.z, &spec),
+            "box" => self.fill_box(op, false, &spec),
+            "hollow_box" => self.fill_box(op, true, &spec),
+            "walls" => self.walls(op, &spec),
+            "pillars" => self.pillars(op, &spec),
+            "line" => self.line(op, &spec),
+            "cylinder" => self.cylinder(op, &spec),
+            "sphere" => self.sphere(op, &spec),
+            _ => {}
+        }
+    }
+
+    fn fill_box(&mut self, op: &Op, hollow: bool, spec: &Spec) {
+        let (x0, x1) = minmax(op.x1, op.x2);
+        let (y0, y1) = minmax(op.y1, op.y2);
+        let (z0, z1) = minmax(op.z1, op.z2);
+        for y in self.range(y0, y1) {
+            for x in self.range(x0, x1) {
+                for z in self.range(z0, z1) {
+                    if hollow && x > x0 && x < x1 && y > y0 && y < y1 && z > z0 && z < z1 {
+                        continue;
+                    }
+                    self.put_spec(x, y, z, spec);
+                }
+            }
+        }
+    }
+
+    fn walls(&mut self, op: &Op, spec: &Spec) {
+        let (x0, x1) = minmax(op.x1, op.x2);
+        let (y0, y1) = minmax(op.y1, op.y2);
+        let (z0, z1) = minmax(op.z1, op.z2);
+        for y in self.range(y0, y1) {
+            for x in self.range(x0, x1) {
+                for z in self.range(z0, z1) {
+                    if x == x0 || x == x1 || z == z0 || z == z1 {
+                        self.put_spec(x, y, z, spec);
+                    }
+                }
+            }
+        }
+    }
+
+    fn pillars(&mut self, op: &Op, spec: &Spec) {
+        let (y0, y1) = minmax(op.y1, op.y2);
+        for (cx, cz) in [(op.x1, op.z1), (op.x2, op.z1), (op.x1, op.z2), (op.x2, op.z2)] {
+            for y in self.range(y0, y1) {
+                self.put_spec(cx, y, cz, spec);
+            }
+        }
+    }
+
+    fn line(&mut self, op: &Op, spec: &Spec) {
+        let steps = (op.x2 - op.x1).abs().max((op.y2 - op.y1).abs()).max((op.z2 - op.z1).abs());
+        if steps == 0 {
+            return self.put_spec(op.x1, op.y1, op.z1, spec);
+        }
+        for i in 0..=steps {
+            let t = i as f64 / steps as f64;
+            let lerp = |a: i32, b: i32| (a as f64 + (b - a) as f64 * t).round() as i32;
+            self.put_spec(lerp(op.x1, op.x2), lerp(op.y1, op.y2), lerp(op.z1, op.z2), spec);
+        }
+    }
+
+    fn cylinder(&mut self, op: &Op, spec: &Spec) {
+        let b = self.limits.bound;
+        let r = op.radius.clamp(1, b);
+        let h = op.height.clamp(1, b * 2);
+        let outer = (r as f64 + 0.35).powi(2);
+        let inner = if op.hollow { ((r as f64 - 0.65).max(0.0)).powi(2) } else { -1.0 };
+        for dy in 0..h {
+            for dx in -r..=r {
+                for dz in -r..=r {
+                    let d = (dx * dx + dz * dz) as f64;
+                    if d <= outer && d >= inner {
+                        self.put_spec(op.x + dx, op.y + dy, op.z + dz, spec);
+                    }
+                }
+            }
+        }
+    }
+
+    fn sphere(&mut self, op: &Op, spec: &Spec) {
+        let r = op.radius.clamp(1, self.limits.bound);
+        let outer = (r as f64 + 0.35).powi(2);
+        let inner = if op.hollow { ((r as f64 - 0.95).max(0.0)).powi(2) } else { -1.0 };
+        for dy in -r..=r {
+            for dx in -r..=r {
+                for dz in -r..=r {
+                    let d = (dx * dx + dy * dy + dz * dz) as f64;
+                    if d <= outer && d >= inner {
+                        self.put_spec(op.x + dx, op.y + dy, op.z + dz, spec);
+                    }
+                }
+            }
+        }
+    }
+
+    // ---- roofs -------------------------------------------------------------------------------
+
+    fn roof_mats(&self, plan: &Plan, op: &Op) -> Option<RoofMats> {
+        let stairs = plan.resolve(op.stair_block.as_deref().or(op.block.as_deref())?)?;
+        let trim = op.trim_stair_block.as_deref().and_then(|b| plan.resolve(b));
+        let ridge = match op.ridge_block.as_deref().and_then(|b| plan.resolve(b)) {
+            Some(r) => r,
+            None => stairs.map(slab_for),
+        };
+        let trim_ridge = if op.ridge_block.is_none() { trim.as_ref().map(|t| t.map(slab_for)) } else { None };
+        let gable = match op.gable_block.as_deref().and_then(|b| plan.resolve(b)) {
+            Some(g) => Some(g),
+            None => Some(stairs.map(|s| default_gable_block(base_id(s)))),
+        };
+        Some(RoofMats { stairs, trim, ridge, trim_ridge, gable, eave: op.eave_trim.unwrap_or(true) })
+    }
+
+    fn put_roof(&mut self, along_x: bool, along: i32, y: i32, across: i32, spec: &Spec, props: Option<&str>) {
+        let (x, z) = if along_x { (along, across) } else { (across, along) };
+        let state = spec.pick(x, y, z).to_string();
+        match props {
+            Some(p) => self.put(x, y, z, &with_props(&state, p)),
+            None => self.put(x, y, z, &state),
+        }
+    }
+
+    fn put_roof_if_empty(&mut self, along_x: bool, along: i32, y: i32, across: i32, spec: &Spec, props: Option<&str>) {
+        let (x, z) = if along_x { (along, across) } else { (across, along) };
+        if !self.cells.contains_key(&(x, y, z)) {
+            self.put_roof(along_x, along, y, across, spec, props);
+        }
+    }
+
+    fn gable_roof(&mut self, plan: &Plan, op: &Op) {
+        let Some(m) = self.roof_mats(plan, op) else { return };
+        let (min_x, max_x) = minmax(op.x1, op.x2);
+        let (min_z, max_z) = minmax(op.z1, op.z2);
+        let base_y = if op.y != 0 { op.y } else { op.y1 };
+        let rax = op.axis.as_deref().is_some_and(|a| a.eq_ignore_ascii_case("x"));
+        let span = if rax { max_z - min_z } else { max_x - min_x };
+        let (len_min, len_max) = if rax { (min_x, max_x) } else { (min_z, max_z) };
+        let (side_min, side_max) = if rax { (min_z, max_z) } else { (min_x, max_x) };
+        let (up_min, up_max) = if rax { ("south", "north") } else { ("east", "west") };
+        for s in 0..=span / 2 {
+            let y = base_y + s;
+            let (low, high) = (side_min + s, side_max - s);
+            for l in len_min..=len_max {
+                let edge = l == len_min || l == len_max;
+                let stairs = if edge { m.trim.as_ref().unwrap_or(&m.stairs) } else { &m.stairs };
+                if low == high {
+                    let ridge = if edge { m.trim_ridge.as_ref().unwrap_or(&m.ridge) } else { &m.ridge };
+                    self.put_roof(rax, l, y, low, ridge, None);
+                    continue;
+                }
+                self.put_roof(rax, l, y, low, stairs, Some(&format!("facing={up_min}")));
+                self.put_roof(rax, l, y, high, stairs, Some(&format!("facing={up_max}")));
+                if edge && m.eave && s >= 1 {
+                    let under = m.trim.as_ref().unwrap_or(&m.stairs);
+                    self.put_roof_if_empty(rax, l, y - 1, low, under, Some(&format!("facing={up_max},half=top")));
+                    self.put_roof_if_empty(rax, l, y - 1, high, under, Some(&format!("facing={up_min},half=top")));
+                }
+                if let Some(g) = &m.gable {
+                    if l == len_min + 1 || l == len_max - 1 {
+                        for c in low + 1..high {
+                            self.put_roof_if_empty(rax, l, y, c, g, None);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fn lean_to_roof(&mut self, plan: &Plan, op: &Op) {
+        let Some(m) = self.roof_mats(plan, op) else { return };
+        let (min_x, max_x) = minmax(op.x1, op.x2);
+        let (min_z, max_z) = minmax(op.z1, op.z2);
+        let base_y = if op.y != 0 { op.y } else { op.y1 };
+        let low = op.facing.as_deref().unwrap_or("south").trim().to_ascii_lowercase();
+        let rows_along_x = low == "north" || low == "south";
+        let up = match low.as_str() {
+            "north" => "south",
+            "east" => "west",
+            "west" => "east",
+            _ => "north",
+        };
+        let depth = if rows_along_x { max_z - min_z + 1 } else { max_x - min_x + 1 };
+        let (w_min, w_max) = if rows_along_x { (min_x, max_x) } else { (min_z, max_z) };
+        for r in 0..depth {
+            let y = base_y + r;
+            let row = match low.as_str() {
+                "north" => min_z + r,
+                "east" => max_x - r,
+                "west" => min_x + r,
+                _ => max_z - r,
+            };
+            for wv in w_min..=w_max {
+                let edge = wv == w_min || wv == w_max;
+                let stairs = if edge { m.trim.as_ref().unwrap_or(&m.stairs) } else { &m.stairs };
+                self.put_roof(rows_along_x, wv, y, row, stairs, Some(&format!("facing={up}")));
+                if edge && m.eave && r >= 1 {
+                    let under = m.trim.as_ref().unwrap_or(&m.stairs);
+                    self.put_roof_if_empty(rows_along_x, wv, y - 1, row, under, Some(&format!("facing={low},half=top")));
+                }
+                if let Some(g) = &m.gable {
+                    if r >= 1 && (wv == w_min + 1 || wv == w_max - 1) {
+                        for fy in base_y..y {
+                            self.put_roof_if_empty(rows_along_x, wv, fy, row, g, None);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // ---- output ------------------------------------------------------------------------------
+
+    pub fn into_grid(self) -> Option<Grid> {
+        if self.cells.is_empty() {
+            return None;
+        }
+        let (mut lo, mut hi) = ([i32::MAX; 3], [i32::MIN; 3]);
+        for &(x, y, z) in self.cells.keys() {
+            for (i, v) in [x, y, z].into_iter().enumerate() {
+                lo[i] = lo[i].min(v);
+                hi[i] = hi[i].max(v);
+            }
+        }
+        let size = [(hi[0] - lo[0] + 1) as usize, (hi[1] - lo[1] + 1) as usize, (hi[2] - lo[2] + 1) as usize];
+        let mut data = vec![u32::MAX; size[0] * size[1] * size[2]];
+        for (&(x, y, z), &id) in &self.cells {
+            let (ix, iy, iz) = ((x - lo[0]) as usize, (y - lo[1]) as usize, (z - lo[2]) as usize);
+            data[iy * size[0] * size[2] + iz * size[0] + ix] = id;
+        }
+        // Remap interned ids to a compact palette in scan order (deterministic output).
+        let mut remap: Vec<u32> = vec![u32::MAX; self.names.len()];
+        let mut palette = vec!["minecraft:air".to_string()];
+        for cell in data.iter_mut() {
+            if *cell == u32::MAX {
+                *cell = 0;
+                continue;
+            }
+            let old = *cell as usize;
+            if remap[old] == u32::MAX {
+                remap[old] = palette.len() as u32;
+                palette.push(self.names[old].clone());
+            }
+            *cell = remap[old];
+        }
+        Some(Grid { origin: lo, size, palette, data })
+    }
+}
+
+struct RoofMats {
+    stairs: Spec,
+    trim: Option<Spec>,
+    ridge: Spec,
+    trim_ridge: Option<Spec>,
+    gable: Option<Spec>,
+    eave: bool,
+}
+
+fn slab_for(state: &str) -> String {
+    base_id(state).replace("_stairs", "_slab")
+}
+
+/// Full block matching a stair material: spruce_stairs → spruce_planks, stone_brick_stairs → stone_bricks.
+fn default_gable_block(stair_base: &str) -> String {
+    let id = stair_base.strip_suffix("_stairs").unwrap_or(stair_base);
+    let name = id.split_once(':').map_or(id, |(_, n)| n);
+    const WOODS: [&str; 12] = [
+        "oak", "spruce", "birch", "jungle", "acacia", "dark_oak", "mangrove", "cherry", "pale_oak", "bamboo", "crimson",
+        "warped",
+    ];
+    if WOODS.contains(&name) {
+        return format!("minecraft:{name}_planks");
+    }
+    if name.ends_with("brick") || name.ends_with("tile") {
+        return format!("minecraft:{name}s");
+    }
+    block::with_namespace(name)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn plan(json: &str) -> Plan {
+        Plan::from_text(json).unwrap()
+    }
+
+    #[test]
+    fn box_walls_and_air_carving() {
+        let p = plan(
+            r#"{"palette":{"S":"stone","A":"air"},"ops":[
+              {"type":"box","block":"S","x1":0,"y1":0,"z1":0,"x2":4,"y2":0,"z2":4},
+              {"type":"walls","block":"S","x1":0,"y1":1,"z1":0,"x2":4,"y2":3,"z2":4},
+              {"type":"set","block":"A","x":2,"y":1,"z":0}]}"#,
+        );
+        let w = World::compile(&p, Limits::default());
+        assert_eq!(w.len(), 25 + 16 * 3 - 1);
+        let g = w.into_grid().unwrap();
+        assert_eq!(g.size, [5, 4, 5]);
+        assert_eq!(g.palette, vec!["minecraft:air", "minecraft:stone"]);
+    }
+
+    #[test]
+    fn max_blocks_truncates() {
+        let p = plan(r#"{"ops":[{"type":"box","block":"stone","x1":0,"y1":0,"z1":0,"x2":9,"y2":9,"z2":9}]}"#);
+        let w = World::compile(&p, Limits { max_blocks: 100, bound: 256 });
+        assert_eq!(w.len(), 100);
+        assert!(w.truncated);
+    }
+
+    #[test]
+    fn gable_roof_has_stairs_and_gables() {
+        let p = plan(
+            r#"{"ops":[{"type":"gable_roof","x1":-3,"z1":-3,"x2":3,"z2":3,"y":4,"axis":"x",
+                "stairBlock":"spruce_stairs","trimStairBlock":"dark_oak_stairs"}]}"#,
+        );
+        let g = World::compile(&p, Limits::default()).into_grid().unwrap();
+        let mats = g.materials();
+        assert!(mats.iter().any(|(b, _)| b == "minecraft:spruce_stairs"));
+        assert!(mats.iter().any(|(b, _)| b == "minecraft:dark_oak_stairs"));
+        assert!(mats.iter().any(|(b, _)| b == "minecraft:spruce_planks"));
+        assert!(g.palette.iter().any(|s| s.contains("facing=south")));
+    }
+
+    #[test]
+    fn sphere_and_cylinder_are_nonempty() {
+        let p = plan(
+            r#"{"ops":[{"type":"sphere","block":"glass","x":0,"y":5,"z":0,"radius":4,"hollow":true},
+                       {"type":"cylinder","block":"stone","x":10,"y":0,"z":0,"radius":3,"height":8}]}"#,
+        );
+        assert!(World::compile(&p, Limits::default()).len() > 100);
+    }
+}

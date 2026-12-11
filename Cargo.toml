@@ -1,0 +1,24 @@
+[package]
+name = "schemforge"
+version = "0.1.0"
+edition = "2021"
+description = "Prompt-to-Minecraft-schematic generator: Claude plans, a fast Rust compiler builds .schem/.litematic"
+license = "MIT"
+
+[dependencies]
+anyhow = "1"
+clap = { version = "4", features = ["derive"] }
+flate2 = "1"
+rustc-hash = "2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+base64 = "0.22"
+image = { version = "0.25", default-features = false, features = ["png"] }
+ureq = { version = "2", features = ["json"] }
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+opt-level = 3
+panic = "abort"
+strip = true
