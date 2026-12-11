@@ -94,6 +94,7 @@ impl Demo {
         }
         let context = crate::brief::context(&self.terrain, blocks.as_ref(), &self.backend.images);
         let visual = if self.backend.images.is_empty() { 0 } else { self.visual_rounds };
+        let ref_hist = self.backend.images.first().and_then(|i| crate::colorstat::reference(&i.path));
         let backend = &mut self.backend;
         let mut ask = |m: &crate::repair::Messages, x: &[crate::image_ref::ImageData]| {
             let start = Instant::now();
@@ -107,7 +108,7 @@ impl Demo {
             eprint!("\r{:60}\r", "");
             r
         };
-        let result = crate::repair::run(prompt, &context, self.max_blocks, self.rounds, visual, limits, blocks.as_ref(), &mut ask, &mut |l| println!("  {l}"));
+        let result = crate::repair::run(prompt, &context, self.max_blocks, self.rounds, visual, ref_hist.as_deref(), limits, blocks.as_ref(), &mut ask, &mut |l| println!("  {l}"));
         let used = self.backend.usage.since(before);
         let (built, text) = match result {
             Ok(r) => r,

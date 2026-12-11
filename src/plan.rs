@@ -81,6 +81,9 @@ pub struct Op {
     pub period: i32,
     /// `spire`: terrace height in layers (1 = smooth slope, 3 = broad steps).
     pub tier: i32,
+    /// `rim`: `in`/`out` = direction the stairs rise (default out); `half` = `top`|`bottom` for stairs/slabs. `stairs`: `rail` = flank block on both sides.
+    pub half: Option<String>,
+    pub rail: Option<String>,
     pub axis: Option<String>,
     pub facing: Option<String>,
     pub stair_block: Option<String>,

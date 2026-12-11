@@ -514,9 +514,15 @@ pub fn render(g: &Grid, s: i32) -> RgbImage {
 }
 
 pub fn render_with(g: &Grid, s: i32, pack: Option<&Pack>) -> RgbImage {
+    render_stats(g, s, pack).0
+}
+
+/// Renders and also returns the colour-balance histogram of the painted (non-sky) pixels.
+pub fn render_stats(g: &Grid, s: i32, pack: Option<&Pack>) -> (RgbImage, Vec<f32>) {
     let [sx, sy, sz] = g.size.map(|v| v as i32);
     let (w, h) = ((sx + sz) * s + 2 * s, (sx + sz) * s / 2 + sy * s + 2 * s);
     let mut img = RgbImage::new(w as u32, h as u32);
+    let mut painted = vec![false; (w * h) as usize];
     for y in 0..h {
         let t = y as f32 / h as f32;
         let c = Rgb([(120.0 + 95.0 * t) as u8, (170.0 + 60.0 * t) as u8, (235.0 + 15.0 * t) as u8]);
@@ -611,6 +617,9 @@ pub fn render_with(g: &Grid, s: i32, pack: Option<&Pack>) -> RgbImage {
                         maxx = maxx.max(ix);
                         miny = miny.min(iy);
                         maxy = maxy.max(iy);
+                        if p.rgba[3] > 200 {
+                            painted[(iy * w + ix) as usize] = true;
+                        }
                         let dst = img.get_pixel_mut(ix as u32, iy as u32);
                         let al = p.rgba[3] as f32 / 255.0;
                         for k in 0..3 {
@@ -621,13 +630,14 @@ pub fn render_with(g: &Grid, s: i32, pack: Option<&Pack>) -> RgbImage {
             }
         }
     }
+    let stats = crate::colorstat::histogram(&img, |x, y, _| painted[(y as i32 * w + x as i32) as usize]);
     if maxx < minx {
-        return img;
+        return (img, stats);
     }
     let m = (s * 2).max(12);
     let (x0, y0) = ((minx - m).max(0), (miny - m).max(0));
     let (x1, y1) = ((maxx + m).min(w - 1), (maxy + m).min(h - 1));
-    image::imageops::crop_imm(&img, x0 as u32, y0 as u32, (x1 - x0 + 1) as u32, (y1 - y0 + 1) as u32).to_image()
+    (image::imageops::crop_imm(&img, x0 as u32, y0 as u32, (x1 - x0 + 1) as u32, (y1 - y0 + 1) as u32).to_image(), stats)
 }
 
 #[cfg(test)]

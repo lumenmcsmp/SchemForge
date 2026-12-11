@@ -161,6 +161,12 @@ enum Cmd {
         /// Print a top-down character map of layer y (legend below it).
         #[arg(long)]
         slice: Option<usize>,
+        /// Compare the build's colour balance with a reference image.
+        #[arg(long)]
+        vs: Option<PathBuf>,
+        /// Cutaway: drop every layer above this y index before rendering.
+        #[arg(long)]
+        cut_above: Option<usize>,
     },
     /// Compile a JSON build plan into schematic files (+ preview PNG).
     Compile { plan: PathBuf, #[command(flatten)] o: OutOpts },
@@ -236,6 +242,7 @@ fn main() -> Result<()> {
             let context = schemforge::brief::context(&terrain, blocks.as_ref(), &backend.images);
             ctrlc::set_handler(schemforge::cancel::request)?;
             let visual = if backend.images.is_empty() { 0 } else { s.visual_rounds };
+            let ref_hist = backend.images.first().and_then(|i| schemforge::colorstat::reference(&i.path));
             let mut ask = |m: &schemforge::repair::Messages, x: &[schemforge::image_ref::ImageData]| {
                 let mut n = 0usize;
                 let r = backend.ask(m, x, |t| {
@@ -248,7 +255,7 @@ fn main() -> Result<()> {
             };
             let limits = Limits { max_blocks: o.max_blocks, ..Limits::default() };
             let res = schemforge::repair::run(
-                &prompt, &context, o.max_blocks, s.repair_rounds, visual, limits, blocks.as_ref(), &mut ask, &mut |l| eprintln!("{l}"),
+                &prompt, &context, o.max_blocks, s.repair_rounds, visual, ref_hist.as_deref(), limits, blocks.as_ref(), &mut ask, &mut |l| eprintln!("{l}"),
             );
             let (built, text) = match res {
                 Err(e) if schemforge::cancel::is_cancel(&e) => {
@@ -265,7 +272,7 @@ fn main() -> Result<()> {
             meta.tokens = backend.usage;
             finish_built(built, &o, Some(&text), meta)
         }
-        Cmd::Inspect { file, png, size, rot, layers, slice } => {
+        Cmd::Inspect { file, png, size, rot, layers, slice, vs, cut_above } => {
             let (name, mut grid) = schemforge::import::load(&store::viewable(&file))?;
             println!("{name}: {}x{}x{}, {} blocks, {} states", grid.size[0], grid.size[1], grid.size[2], grid.block_count(), grid.palette.len());
             for (b, n) in grid.materials().iter().take(30) {
@@ -323,6 +330,14 @@ fn main() -> Result<()> {
                     println!("{c} = {b}");
                 }
             }
+            if let Some(c) = cut_above {
+                let [sx, sy, sz] = grid.size;
+                for y in (c + 1)..sy {
+                    for i in 0..sx * sz {
+                        grid.data[y * sx * sz + i] = 0;
+                    }
+                }
+            }
             for _ in 0..rot % 4 {
                 grid = schemforge::world::rotate_y(&grid);
             }
@@ -331,6 +346,10 @@ fn main() -> Result<()> {
             } else {
                 schemforge::preview::render(&grid, 8)
             };
+            if let Some(r) = vs.as_deref().and_then(schemforge::colorstat::reference) {
+                let (_, _, stats) = schemforge::preview::render_png_stats(&grid, 600)?;
+                println!("{}", schemforge::colorstat::compare(&r, &stats));
+            }
             let out = png.unwrap_or_else(|| PathBuf::from(format!("{}.png", builder::slug(&name))));
             img.save(&out)?;
             println!("preview → {}", out.display());

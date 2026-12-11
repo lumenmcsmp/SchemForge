@@ -93,15 +93,22 @@ pub fn render_png(g: &Grid) -> anyhow::Result<Vec<u8>> {
 
 /// Like [`render_png`] with a target size for the longest axis; also returns the (width, height).
 pub fn render_png_sized(g: &Grid, target: i32) -> anyhow::Result<(Vec<u8>, (u32, u32))> {
-    let img = if crate::render3d::available() {
-        crate::render3d::render(g, crate::render3d::scale_for(g, target))
+    render_png_stats(g, target).map(|(b, d, _)| (b, d))
+}
+
+/// PNG bytes, (width, height) and the colour-balance histogram of the painted pixels.
+pub fn render_png_stats(g: &Grid, target: i32) -> anyhow::Result<(Vec<u8>, (u32, u32), Vec<f32>)> {
+    let (img, stats) = if crate::render3d::available() {
+        crate::render3d::render_stats(g, crate::render3d::scale_for(g, target), crate::textures::auto())
     } else {
         let longest = g.size[0].max(g.size[2]).max(g.size[1]) as i32;
-        render(g, (target / longest.max(1)).clamp(3, 12))
+        let img = render(g, (target / longest.max(1)).clamp(3, 12));
+        let stats = crate::colorstat::histogram(&img, |_, _, p| p != [24, 26, 33]);
+        (img, stats)
     };
     let mut out = std::io::Cursor::new(Vec::new());
     img.write_to(&mut out, image::ImageFormat::Png)?;
-    Ok((out.into_inner(), (img.width(), img.height())))
+    Ok((out.into_inner(), (img.width(), img.height()), stats))
 }
 
 /// Renders an image as truecolor ANSI half-blocks, at most `cols` characters wide.

@@ -86,6 +86,13 @@ pub struct World {
     alt: Option<Spec>,
 }
 
+/// Outer-corner stair for a cell whose rise is `fx` along x and `fz` along z: facing `fx`, left/right shape chosen so the
+/// raised quarter sits on the `fz` side.
+fn stair_corner<'a>(fx: &'a str, fz: &str) -> (&'a str, &'static str) {
+    let right_of = match fx { "north" => "east", "south" => "west", "east" => "south", _ => "north" };
+    (fx, if right_of == fz { "outer_right" } else { "outer_left" })
+}
+
 fn ragged_cut(op: &Op, x: i32, z: i32) -> i32 {
     (op.ragged * crate::mix::unit_hash(op.seed, x, 3, z).powf(1.4)).round() as i32
 }
@@ -318,6 +325,7 @@ impl World {
             "spire" | "pyramid" => self.spire(plan, op, &spec),
             "scatter" => self.scatter(op, &spec),
             "terrain" => self.terrain(plan, op, &spec),
+            "rim" => self.rim(op, &spec),
             "stairs" => self.stairs(plan, op, &spec),
             _ => {}
         }
@@ -327,13 +335,24 @@ impl World {
         let (x0, x1) = minmax(op.x1, op.x2);
         let (y0, y1) = minmax(op.y1, op.y2);
         let (z0, z1) = minmax(op.z1, op.z2);
+        let t = op.thickness.max(1);
+        let floors = hollow && op.period > 1;
         for y in self.range(y0, y1) {
             for x in self.range(x0, x1) {
                 for z in self.range(z0, z1) {
                     if op.ragged > 0.0 && y > y1 - ragged_cut(op, x, z) {
                         continue;
                     }
-                    if hollow && x > x0 && x < x1 && y > y0 && y < y1 && z > z0 && z < z1 {
+                    if hollow && x >= x0 + t && x <= x1 - t && y >= y0 + t && y <= y1 - t && z >= z0 + t && z <= z1 - t {
+                        // interior decks every `period` layers (material `block2`, else `block`)
+                        if floors && (y - y0) % op.period == 0 {
+                            let alt = self.alt.clone();
+                            self.put_spec(x, y, z, alt.as_ref().unwrap_or(spec));
+                        }
+                        continue;
+                    }
+                    if floors && hollow && op.pattern.is_none() {
+                        self.put_spec(x, y, z, spec);
                         continue;
                     }
                     self.put_pat(op, x, y, z, spec);
@@ -352,7 +371,8 @@ impl World {
                     if op.ragged > 0.0 && y > y1 - ragged_cut(op, x, z) {
                         continue;
                     }
-                    if x == x0 || x == x1 || z == z0 || z == z1 {
+                    let t = op.thickness.max(1);
+                    if x < x0 + t || x > x1 - t || z < z0 + t || z > z1 - t {
                         self.put_pat(op, x, y, z, spec);
                     }
                 }
@@ -465,6 +485,8 @@ impl World {
         let thick = if op.thickness > 0 { op.thickness as f64 } else if op.stair_block.is_some() { 2.0 } else { 1.0 };
         let stairs = if op.round { None } else { op.stair_block.as_deref().and_then(|b| plan.resolve(b)) };
         let tiers = ((h + tier - 1) / tier).max(1);
+        // A hollow shell must be thick enough that consecutive layers share faces (not just corners) as the radius shrinks.
+        let thick = if op.hollow && tiers > 1 { thick.max(((r1 - r0).abs() / (tiers - 1) as f64).ceil() + 1.0) } else { thick };
         let radius_at = |dy: i32| -> f64 {
             let k = (dy / tier).min(tiers - 1);
             let t = if tiers > 1 { k as f64 / (tiers - 1) as f64 } else { 0.0 };
@@ -495,9 +517,8 @@ impl World {
                             let half = if top_open && !(bottom_open && r1 < r0) { "bottom" } else { "top" };
                             let fxd = if dx > 0 { "west" } else { "east" };
                             let fzd = if dz > 0 { "north" } else { "south" };
-                            let right_of = |f: &str| match f { "north" => "east", "south" => "west", "east" => "south", _ => "north" };
                             let (facing, shape) = if dx.abs() == dz.abs() && dx != 0 {
-                                (fxd, if right_of(fxd) == fzd { "outer_right" } else { "outer_left" })
+                                stair_corner(fxd, fzd)
                             } else if dx.abs() > dz.abs() {
                                 (fxd, "straight")
                             } else {
@@ -508,7 +529,28 @@ impl World {
                             continue;
                         }
                     }
-                    self.put_spec(op.x + dx + ox, op.y + dy, op.z + dz + oz, spec);
+                    let (px, py, pz) = (op.x + dx + ox, op.y + dy, op.z + dz + oz);
+                    if op.pattern.as_deref().is_some_and(|p| p.eq_ignore_ascii_case("tiers")) {
+                        let alt = self.alt.clone();
+                        match alt {
+                            Some(a) if (dy / tier) % op.period.max(2) == 0 => self.put_spec(px, py, pz, &a),
+                            _ => self.put_spec(px, py, pz, spec),
+                        }
+                    } else {
+                        self.put_pat(op, px, py, pz, spec);
+                    }
+                }
+            }
+            // interior decks of hollow pyramids: every `period` layers, material `block2` (else `block`)
+            if op.hollow && op.period > 1 && dy > 0 && dy < h - 1 && dy % op.period == 0 {
+                let alt = self.alt.clone();
+                let inner = (r - thick).floor() as i32;
+                for dx in -inner..=inner {
+                    for dz in -inner..=inner {
+                        if inside(dx as f64, dz as f64, r - thick) {
+                            self.put_spec(op.x + dx + ox, op.y + dy, op.z + dz + oz, alt.as_ref().unwrap_or(spec));
+                        }
+                    }
                 }
             }
         }
@@ -567,6 +609,52 @@ impl World {
         }
     }
 
+    /// Ring of stairs/slabs/blocks around a rectangle (cornices, ledges, coping, parapet lips). Stairs rise `in`ward or
+    /// `out`ward (default out) with correct outer-corner shapes; `half` top|bottom; `thickness` = number of concentric rings;
+    /// `height` = stacked layers.
+    fn rim(&mut self, op: &Op, spec: &Spec) {
+        let (x0, x1) = minmax(op.x1, op.x2);
+        let (z0, z1) = minmax(op.z1, op.z2);
+        let y = if op.y != 0 { op.y } else { op.y1 };
+        let inward = op.facing.as_deref().is_some_and(|f| f.eq_ignore_ascii_case("in") || f.eq_ignore_ascii_case("inward"));
+        let half = if op.half.as_deref().is_some_and(|h| h.eq_ignore_ascii_case("top")) { "top" } else { "bottom" };
+        for ring in 0..op.thickness.max(1) {
+            let (a0, a1, b0, b1) = (x0 + ring, x1 - ring, z0 + ring, z1 - ring);
+            if a0 > a1 || b0 > b1 {
+                break;
+            }
+            for x in self.range(a0, a1) {
+                for z in self.range(b0, b1) {
+                    let (sx, sz) = ((x == a1) as i32 - (x == a0) as i32, (z == b1) as i32 - (z == b0) as i32);
+                    if sx == 0 && sz == 0 {
+                        continue;
+                    }
+                    for l in 0..op.height.max(1) {
+                        let state = spec.pick(x, y + l, z).to_string();
+                        let id = base_id(&state).to_string();
+                        let placed = if id.ends_with("_stairs") {
+                            // direction of rise along x and z (inward = toward the centre)
+                            let dirx = if sx == 0 { None } else if (sx > 0) != inward { Some("east") } else { Some("west") };
+                            let dirz = if sz == 0 { None } else if (sz > 0) != inward { Some("south") } else { Some("north") };
+                            let (facing, shape) = match (dirx, dirz) {
+                                (Some(fx), Some(fz)) => stair_corner(fx, fz),
+                                (Some(fx), None) => (fx, "straight"),
+                                (None, Some(fz)) => (fz, "straight"),
+                                _ => continue,
+                            };
+                            with_props(&state, &format!("facing={facing},half={half},shape={shape}"))
+                        } else if id.ends_with("_slab") {
+                            with_props(&state, &format!("type={half}"))
+                        } else {
+                            state
+                        };
+                        self.put(x, y + l, z, &placed);
+                    }
+                }
+            }
+        }
+    }
+
     /// Staircase run: `height` steps climbing toward `facing` (the direction you walk uphill) from (x,y,z),
     /// `width` blocks wide, with solid fill underneath so nothing floats. `block` is a stairs block.
     fn stairs(&mut self, plan: &Plan, op: &Op, spec: &Spec) {
@@ -595,6 +683,16 @@ impl World {
                 };
                 for yy in op.y..y {
                     self.put_spec(x, yy, z, &under);
+                }
+            }
+            // flanking rails/walls, one block higher than the step they border
+            if let Some(rail) = op.rail.as_deref().and_then(|b| plan.resolve(b)) {
+                let y = op.y + i;
+                for w in [-1, width] {
+                    let (x, z) = (op.x + dx * i + side.0 * w, op.z + dz * i + side.1 * w);
+                    for yy in op.y..=y + op.thickness.max(1) {
+                        self.put_spec(x, yy, z, &rail);
+                    }
                 }
             }
         }
@@ -947,6 +1045,38 @@ mod tests {
         let inv = compile(r#"{"palette":{"S":"minecraft:stone_brick_stairs"},"ops":[{"type":"pyramid","block":"stone","stairBlock":"S","hollow":true,"x":0,"y":0,"z":0,"radius":1,"radius2":12,"height":12}]}"#).into_grid().unwrap();
         assert!(inv.palette.iter().any(|s| s.contains("half=top") && s.contains("stone_brick_stairs")));
         assert!(inv.palette.iter().any(|s| s.contains("shape=outer_")));
+    }
+
+    #[test]
+    fn rims_rails_thick_shells_floors() {
+        let compile = |json: &str| World::compile(&plan(json), Limits::default());
+        // rim: ring of 8x8 -> 28 cells; outward stairs; corners get outer shapes
+        let g = compile(r#"{"ops":[{"type":"rim","block":"stone_brick_stairs","x1":0,"z1":0,"x2":7,"z2":7,"y":0,"facing":"out","half":"top"}]}"#).into_grid().unwrap();
+        assert_eq!(g.block_count(), 28);
+        assert!(g.palette.iter().any(|s| s.contains("shape=outer_") && s.contains("half=top")));
+        let n = g.palette.iter().filter(|s| s.contains("shape=outer_")).count();
+        assert!(n >= 2 && n <= 4, "corner variants {n}");
+        // two concentric rings of slabs
+        let g = compile(r#"{"ops":[{"type":"rim","block":"stone_brick_slab","x1":0,"z1":0,"x2":9,"z2":9,"y":2,"thickness":2,"half":"top"}]}"#).into_grid().unwrap();
+        assert_eq!(g.block_count(), 36 + 28);
+        assert!(g.palette.iter().any(|s| s.contains("type=top")));
+        // rails flank a staircase
+        let with = compile(r#"{"ops":[{"type":"stairs","block":"stone_stairs","rail":"stone_brick_wall","x":0,"y":0,"z":0,"facing":"north","height":5,"width":3}]}"#).len();
+        let without = compile(r#"{"ops":[{"type":"stairs","block":"stone_stairs","x":0,"y":0,"z":0,"facing":"north","height":5,"width":3}]}"#).len();
+        assert!(with > without + 10);
+        // thick hollow box + decks
+        let thin = compile(r#"{"ops":[{"type":"hollow_box","block":"stone","x1":0,"y1":0,"z1":0,"x2":12,"y2":12,"z2":12}]}"#).len();
+        let thick = compile(r#"{"ops":[{"type":"hollow_box","block":"stone","thickness":2,"x1":0,"y1":0,"z1":0,"x2":12,"y2":12,"z2":12}]}"#).len();
+        let decks = compile(r#"{"ops":[{"type":"hollow_box","block":"stone","block2":"oak_planks","period":4,"thickness":2,"x1":0,"y1":0,"z1":0,"x2":12,"y2":12,"z2":12}]}"#).len();
+        assert!(thick > thin && decks > thick);
+        let walls2 = compile(r#"{"ops":[{"type":"walls","block":"stone","thickness":2,"x1":0,"y1":0,"z1":0,"x2":9,"y2":0,"z2":9}]}"#).len();
+        assert_eq!(walls2, 100 - 36);
+        // pyramid decks and tier bands
+        let hollow = compile(r#"{"ops":[{"type":"pyramid","block":"stone","hollow":true,"x":0,"y":0,"z":0,"radius":12,"radius2":2,"height":13}]}"#).len();
+        let decked = compile(r#"{"ops":[{"type":"pyramid","block":"stone","block2":"oak_planks","period":4,"hollow":true,"x":0,"y":0,"z":0,"radius":12,"radius2":2,"height":13}]}"#);
+        assert!(decked.len() > hollow);
+        let banded = compile(r#"{"ops":[{"type":"pyramid","block":"stone","block2":"gold_block","pattern":"tiers","tier":2,"period":2,"x":0,"y":0,"z":0,"radius":12,"radius2":2,"height":13}]}"#).into_grid().unwrap();
+        assert!(banded.materials().iter().any(|m| m.0 == "minecraft:gold_block") && banded.materials().iter().any(|m| m.0 == "minecraft:stone"));
     }
 
     #[test]

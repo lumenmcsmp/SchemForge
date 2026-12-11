@@ -6,6 +6,7 @@ pub mod brief;
 pub mod builder;
 pub mod cancel;
 pub mod catalog;
+pub mod colorstat;
 pub mod claude;
 pub mod demo;
 pub mod export;

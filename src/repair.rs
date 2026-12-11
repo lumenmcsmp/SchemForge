@@ -41,6 +41,7 @@ pub fn run(
     max_blocks: usize,
     rounds: usize,
     visual_rounds: usize,
+    ref_hist: Option<&[f32]>,
     limits: Limits,
     allowed: Option<&crate::catalog::BlockSet>,
     ask: &mut Ask,
@@ -83,14 +84,15 @@ pub fn run(
     }
     // Visual rounds: show the model its own render next to the reference and let it fix the differences.
     for round in 1..=visual_rounds {
-        let (png, (w, h)) = match crate::preview::render_png_sized(&best.grid, 700) {
+        let (png, (w, h), stats) = match crate::preview::render_png_stats(&best.grid, 900) {
             Ok(r) => r,
             Err(_) => break,
         };
         log(&format!("visual round {round}/{visual_rounds}: comparing the build with the reference"));
         let shot = crate::image_ref::from_png(&png, "build-preview.png", w, h);
         msgs.push(("assistant", best_text.clone()));
-        msgs.push(("user", VISUAL_FEEDBACK.to_string()));
+        let colours = ref_hist.map(|r| crate::colorstat::compare(r, &stats)).unwrap_or_default();
+        msgs.push(("user", format!("{VISUAL_FEEDBACK}\n\n{colours}")));
         let reply = match ask(&msgs, &[shot]) {
             Ok(t) => t,
             Err(e) if crate::cancel::is_cancel(&e) => {
@@ -140,7 +142,7 @@ mod tests {
             }
             Ok(if calls == 1 { BAD } else { GOOD }.to_string())
         };
-        let (b, text) = run("x", "", 1000, 2, 0, Limits::default(), None, &mut ask, &mut |_| {}).unwrap();
+        let (b, text) = run("x", "", 1000, 2, 0, None, Limits::default(), None, &mut ask, &mut |_| {}).unwrap();
         assert_eq!(calls, 2, "stops once clean");
         assert!(issues(&b).is_empty());
         assert!(text.contains("line"));
@@ -154,7 +156,7 @@ mod tests {
             calls += 1;
             Ok(if calls == 1 { BAD.to_string() } else { "not json".to_string() })
         };
-        let (b, _) = run("x", "", 1000, 2, 0, Limits::default(), None, &mut ask, &mut |_| {}).unwrap();
+        let (b, _) = run("x", "", 1000, 2, 0, None, Limits::default(), None, &mut ask, &mut |_| {}).unwrap();
         assert_eq!(b.report.floating_blocks, 1);
         assert_eq!(calls, 3);
     }
@@ -166,7 +168,7 @@ mod tests {
             shots += x.len();
             Ok(if x.is_empty() { GOOD } else { "{\"name\":\"v\",\"ops\":[{\"type\":\"box\",\"block\":\"stone\",\"x1\":0,\"y1\":0,\"z1\":0,\"x2\":4,\"y2\":2,\"z2\":4}]}" }.to_string())
         };
-        let (b, text) = run("x", "", 1000, 1, 1, Limits::default(), None, &mut ask, &mut |_| {}).unwrap();
+        let (b, text) = run("x", "", 1000, 1, 1, None, Limits::default(), None, &mut ask, &mut |_| {}).unwrap();
         assert_eq!(shots, 1);
         assert!(text.contains("\"v\"") && b.grid.size[0] == 5);
     }
