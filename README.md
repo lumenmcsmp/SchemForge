@@ -78,3 +78,7 @@ Block entities (chests/signs), terrain-aware anchoring from a world/region file 
 ### Visual rounds
 
 With a reference image, `--visual-rounds N` (default 1; `/visual N` in the demo) renders the build, shows the model that render next to the reference and asks for a corrected plan. A revision is kept only if it doesn't truncate the build or add many warnings.
+
+### Shape primitives for references
+
+`arch` (`style`: round / pointed / stepped), `spire` (`jag`, `curve`, `leanX/leanZ`), `terrain` (hills, plateaus, ridges, craters with a grass top layer), `stairs` (filled staircase runs) and `ragged` tops on `box`/`walls`. See `schemforge guide`.

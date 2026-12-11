@@ -15,8 +15,9 @@ pub fn context(terrain: &Terrain, blocks: Option<&BlockSet>, images: &[ImageData
              structure, repeated elements (their count and arrangement), silhouettes (spires, arches, stairs), the ground/terrain treatment, \
              and the weathering and vegetation, as faithfully as the block budget allows. Pick a footprint that suits the reference (up to \
              ±48 on x/z) and keep structures to scale with each other. If it is a diorama or island view, also build the ground base \
-             (grass top, dirt, stone beneath) under and around the structures with box/scatter ops. Use `arch` for arches, `spire` for \
-             tapering towers, `scatter` for rubble/moss/vines/grass tufts, and `scatter` with mode `erode` to weather ruins. Prefer many \
+             (grass top, dirt, stone beneath) under and around the structures with box/scatter ops. Use `arch` (style round/pointed/stepped, thickness 2-3) for arches, `spire` (jag, curve, lean) for \
+             tapering rock towers, `terrain` for hills/craters, `stairs` for staircases, `scatter` for rubble/moss/vines/grass tufts, and \
+             `scatter` with mode `erode` to weather ruins. Describe the layout in `summary` first (see rule 8 of the guide). Prefer many \
              varied, individually-shaped features over one repeated stamp.",
             if images.len() > 1 { "S" } else { "" },
             images.iter().map(|i| format!("{}x{}", i.width, i.height)).collect::<Vec<_>>().join(", "),

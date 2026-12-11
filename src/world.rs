@@ -67,6 +67,10 @@ pub struct World {
     pub truncated: bool,
 }
 
+fn ragged_cut(op: &Op, x: i32, z: i32) -> i32 {
+    (op.ragged * crate::mix::unit_hash(op.seed, x, 3, z).powf(1.4)).round() as i32
+}
+
 fn minmax(a: i32, b: i32) -> (i32, i32) {
     (a.min(b), a.max(b))
 }
@@ -176,6 +180,8 @@ impl World {
             "arch" => self.arch(op, &spec),
             "spire" => self.spire(op, &spec),
             "scatter" => self.scatter(op, &spec),
+            "terrain" => self.terrain(plan, op, &spec),
+            "stairs" => self.stairs(plan, op, &spec),
             _ => {}
         }
     }
@@ -187,6 +193,9 @@ impl World {
         for y in self.range(y0, y1) {
             for x in self.range(x0, x1) {
                 for z in self.range(z0, z1) {
+                    if op.ragged > 0.0 && y > y1 - ragged_cut(op, x, z) {
+                        continue;
+                    }
                     if hollow && x > x0 && x < x1 && y > y0 && y < y1 && z > z0 && z < z1 {
                         continue;
                     }
@@ -203,6 +212,9 @@ impl World {
         for y in self.range(y0, y1) {
             for x in self.range(x0, x1) {
                 for z in self.range(z0, z1) {
+                    if op.ragged > 0.0 && y > y1 - ragged_cut(op, x, z) {
+                        continue;
+                    }
                     if x == x0 || x == x1 || z == z0 || z == z1 {
                         self.put_spec(x, y, z, spec);
                     }
@@ -278,11 +290,16 @@ impl World {
         let rise = if op.height > 0 { op.height as f64 } else { half };
         let th = op.thickness.max(1) as f64;
         let (ih, ir) = ((half - th).max(0.0), (rise - th).max(0.0));
+        let p = match op.style.as_deref().map(str::to_ascii_lowercase).as_deref() {
+            Some("pointed") | Some("gothic") => 1.45,
+            Some("stepped") | Some("square") | Some("boxy") => 3.6,
+            _ => 2.0,
+        };
         for u in a..=b {
             let du = u as f64 - centre;
             for v in 0..=(rise.ceil() as i32 + 1) {
-                let outer = (du / half).powi(2) + (v as f64 / rise).powi(2) <= 1.0;
-                let inner = ih > 0.0 && ir > 0.0 && (du / ih).powi(2) + (v as f64 / ir).powi(2) < 1.0;
+                let outer = (du / half).abs().powf(p) + (v as f64 / rise).powf(p) <= 1.0;
+                let inner = ih > 0.0 && ir > 0.0 && (du / ih).abs().powf(p) + (v as f64 / ir).powf(p) < 1.0;
                 if outer && !inner {
                     for w in 0..width {
                         let (x, z) = if along_x { (u, perp0 + w) } else { (perp0 + w, u) };
@@ -293,27 +310,118 @@ impl World {
         }
     }
 
-    /// Tapered tower: cross-section shrinks linearly from `radius` (base) to `radius2` (top), square or `round`.
+    /// Tapered tower: cross-section shrinks from `radius` (base) to `radius2` (top) along `curve`, square or `round`.
+    /// `jag` roughens the silhouette (vertical rock strata + per-column edge noise); `leanX/leanZ` shift the top sideways.
     fn spire(&mut self, op: &Op, spec: &Spec) {
         let (r0, r1) = (op.radius.max(1) as f64, op.radius2.max(0) as f64);
         let h = op.height.clamp(1, self.limits.bound * 2);
-        let inside = |dx: i32, dz: i32, r: f64| {
+        let curve = if op.curve > 0.0 { op.curve as f64 } else { 1.0 };
+        let jag = op.jag.max(0.0) as f64;
+        let inside = |dx: f64, dz: f64, r: f64| {
             if op.round {
-                (dx * dx + dz * dz) as f64 <= (r + 0.35).powi(2)
+                dx * dx + dz * dz <= (r + 0.35).powi(2)
             } else {
-                dx.abs() as f64 <= r && dz.abs() as f64 <= r
+                dx.abs() <= r && dz.abs() <= r
             }
         };
         for dy in 0..h {
             let t = if h > 1 { dy as f64 / (h - 1) as f64 } else { 0.0 };
-            let r = r0 + (r1 - r0) * t;
-            let reach = r.ceil() as i32 + 1;
+            let r = r0 + (r1 - r0) * t.powf(curve);
+            let (ox, oz) = ((op.lean_x as f64 * t).round() as i32, (op.lean_z as f64 * t).round() as i32);
+            // Whole-layer wobble keeps the profile uneven; per-column noise (stable over 3-block strata) makes ridges.
+            let wobble = (crate::mix::unit_hash(op.seed, 0, dy, 91) as f64 - 0.5) * jag;
+            let reach = (r + jag * 2.0).ceil() as i32 + 1;
             for dx in -reach..=reach {
                 for dz in -reach..=reach {
-                    if !inside(dx, dz, r) || (op.hollow && inside(dx, dz, r - 1.0) && dy > 0 && dy < h - 1) {
+                    let n = if jag > 0.0 { (crate::mix::unit_hash(op.seed, dx, dy / 3, dz) as f64 - 0.5) * 2.0 * jag } else { 0.0 };
+                    let reff = (r + wobble + n).max(if r > 0.5 { 0.6 } else { 0.0 });
+                    let (fx, fz) = (dx as f64, dz as f64);
+                    if !inside(fx, fz, reff) || (op.hollow && inside(fx, fz, reff - 1.0) && dy > 0 && dy < h - 1) {
                         continue;
                     }
-                    self.put_spec(op.x + dx, op.y + dy, op.z + dz, spec);
+                    self.put_spec(op.x + dx + ox, op.y + dy, op.z + dz + oz, spec);
+                }
+            }
+        }
+    }
+
+    /// Ground relief for dioramas and bases over the box x1..x2 / z1..z2. Columns are filled from `y1` up to a
+    /// surface of `y + height * f(x,z)`; `style`: `noise` (rolling, default), `hill` (dome), `plateau`, `ridge`,
+    /// `crater` (bowl carved down from `y`). `block` = body, `topBlock` = surface layer, `scale` = feature size.
+    fn terrain(&mut self, plan: &Plan, op: &Op, spec: &Spec) {
+        let (x0, x1) = minmax(op.x1, op.x2);
+        let (z0, z1) = minmax(op.z1, op.z2);
+        let top = op.top_block.as_deref().and_then(|b| plan.resolve(b));
+        let style = op.style.as_deref().unwrap_or("noise").to_ascii_lowercase();
+        let scale = if op.scale > 0 { op.scale as f64 } else { 8.0 };
+        let amp = op.height as f64;
+        let floor = if op.y1 < op.y { op.y1 } else { op.y - 2 };
+        let (cx, cz) = ((x0 + x1) as f64 / 2.0, (z0 + z1) as f64 / 2.0);
+        let (hx, hz) = (((x1 - x0) as f64 / 2.0).max(1.0), ((z1 - z0) as f64 / 2.0).max(1.0));
+        let noise = |x: i32, z: i32, sc: f64| -> f64 {
+            let (fx, fz) = (x as f64 / sc, z as f64 / sc);
+            let (ix, iz) = (fx.floor(), fz.floor());
+            let (tx, tz) = (fx - ix, fz - iz);
+            let sm = |t: f64| t * t * (3.0 - 2.0 * t);
+            let v = |a: f64, b: f64| crate::mix::unit_hash(op.seed, a as i32, 7, b as i32) as f64;
+            let top_l = v(ix, iz) * (1.0 - sm(tx)) + v(ix + 1.0, iz) * sm(tx);
+            let bot_l = v(ix, iz + 1.0) * (1.0 - sm(tx)) + v(ix + 1.0, iz + 1.0) * sm(tx);
+            top_l * (1.0 - sm(tz)) + bot_l * sm(tz)
+        };
+        for x in self.range(x0, x1) {
+            for z in self.range(z0, z1) {
+                let n = noise(x, z, scale) * 0.75 + noise(x, z, scale / 2.5) * 0.25;
+                let d = (((x as f64 - cx) / hx).powi(2) + ((z as f64 - cz) / hz).powi(2)).sqrt();
+                let dome = (1.0 - d).clamp(0.0, 1.0);
+                let dome = dome * dome * (3.0 - 2.0 * dome);
+                let f = match style.as_str() {
+                    "hill" => dome * (0.85 + 0.3 * n),
+                    "plateau" => (dome * 2.4).min(1.0) * (0.9 + 0.1 * n),
+                    "crater" => -(dome * (0.9 + 0.2 * n)),
+                    "ridge" => {
+                        let along = ((x as f64 - cx) / hx).abs().max(((z as f64 - cz) / hz).abs() * 0.0);
+                        ((1.0 - ((z as f64 - cz) / hz).abs()).clamp(0.0, 1.0) * (1.0 - along * 0.6) * (0.7 + 0.5 * n)).max(0.0)
+                    }
+                    _ => n,
+                };
+                let surf = op.y + (amp * f).round() as i32;
+                if surf < op.y {
+                    for y in surf + 1..=op.y {
+                        self.cells.remove(&(x, y, z));
+                    }
+                }
+                for y in self.range(floor, surf) {
+                    let layer = if y == surf { top.as_ref().unwrap_or(spec) } else { spec };
+                    self.put_spec(x, y, z, layer);
+                }
+            }
+        }
+    }
+
+    /// Staircase run: `height` steps climbing toward `facing` (the direction you walk uphill) from (x,y,z),
+    /// `width` blocks wide, with solid fill underneath so nothing floats. `block` is a stairs block.
+    fn stairs(&mut self, plan: &Plan, op: &Op, spec: &Spec) {
+        let dir = op.facing.as_deref().unwrap_or("south").trim().to_ascii_lowercase();
+        let (dx, dz, face, side) = match dir.as_str() {
+            "north" => (0, -1, "south", (1, 0)),
+            "east" => (1, 0, "west", (0, 1)),
+            "west" => (-1, 0, "east", (0, 1)),
+            _ => (0, 1, "north", (1, 0)),
+        };
+        let fill = op.top_block.as_deref().and_then(|b| plan.resolve(b));
+        let width = op.width.max(1);
+        for i in 0..op.height.clamp(1, 64) {
+            for w in 0..width {
+                let (x, z) = (op.x + dx * i + side.0 * w, op.z + dz * i + side.1 * w);
+                let y = op.y + i;
+                let state = spec.pick(x, y, z).to_string();
+                self.put(x, y, z, &with_props(&state, &format!("facing={face}")));
+                let under = match &fill {
+                    Some(f) => f.clone(),
+                    None => spec.map(|s| s.replace("_stairs", "")),
+                };
+                for yy in op.y..y {
+                    self.put_spec(x, yy, z, &under);
                 }
             }
         }
@@ -605,6 +713,34 @@ mod tests {
         assert!(stone > 20 && stone < 125 + 40, "arch + eroded box, got {stone}");
         let w2 = World::compile(&p, Limits::default());
         assert_eq!(w2.len(), g.block_count(), "scatter is deterministic");
+    }
+
+    #[test]
+    fn terrain_stairs_jag_styles() {
+        let count = |json: &str| World::compile(&plan(json), Limits::default()).len();
+        // terrain: hill rises above y, crater carves below it, both deterministic
+        let hill = count(r#"{"ops":[{"type":"terrain","block":"dirt","topBlock":"grass_block","style":"hill","x1":-10,"z1":-10,"x2":10,"z2":10,"y":0,"y1":-2,"height":6,"seed":3}]}"#);
+        let flat = count(r#"{"ops":[{"type":"box","block":"dirt","x1":-10,"y1":-2,"z1":-10,"x2":10,"y2":0,"z2":10}]}"#);
+        assert!(hill > flat, "hill {hill} vs flat {flat}");
+        let crater = count(r#"{"ops":[{"type":"box","block":"dirt","x1":-10,"y1":-6,"z1":-10,"x2":10,"y2":0,"z2":10},
+            {"type":"terrain","block":"dirt","style":"crater","x1":-10,"z1":-10,"x2":10,"z2":10,"y":0,"y1":-6,"height":4}]}"#);
+        assert!(crater < 21 * 21 * 7);
+        // stairs: filled underneath, climbs `height`
+        let w = World::compile(&plan(r#"{"ops":[{"type":"stairs","block":"stone_stairs","x":0,"y":0,"z":0,"facing":"north","height":4,"width":3}]}"#), Limits::default());
+        let g = w.into_grid().unwrap();
+        assert_eq!(g.size[1], 4);
+        assert!(g.palette.iter().any(|s| s.contains("stone_stairs") && s.contains("facing=south")));
+        assert!(g.materials().iter().any(|(b, _)| b == "minecraft:stone"));
+        // jagged spire differs from smooth, same seed is stable; arch styles differ
+        let smooth = r#"{"type":"spire","block":"stone","x":0,"y":0,"z":0,"radius":5,"height":20}"#;
+        let jag = r#"{"type":"spire","block":"stone","x":0,"y":0,"z":0,"radius":5,"height":20,"jag":1.5,"curve":1.6,"leanX":3,"seed":9}"#;
+        let (a, b) = (count(&format!("{{\"ops\":[{smooth}]}}")), count(&format!("{{\"ops\":[{jag}]}}")));
+        assert_ne!(a, b);
+        assert_eq!(b, count(&format!("{{\"ops\":[{jag}]}}")));
+        let arch = |st: &str| count(&format!(r#"{{"ops":[{{"type":"arch","block":"stone","style":"{st}","x1":0,"y1":0,"z1":0,"x2":10,"z2":0,"height":8,"thickness":2,"width":2}}]}}"#));
+        assert!(arch("stepped") > arch("round") && arch("round") > arch("pointed"));
+        let rag = count(r#"{"ops":[{"type":"walls","block":"stone","x1":0,"y1":0,"z1":0,"x2":12,"y2":8,"z2":12,"ragged":5,"seed":2}]}"#);
+        assert!(rag < count(r#"{"ops":[{"type":"walls","block":"stone","x1":0,"y1":0,"z1":0,"x2":12,"y2":8,"z2":12}]}"#));
     }
 
     #[test]

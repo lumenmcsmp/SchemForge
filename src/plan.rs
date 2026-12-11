@@ -46,6 +46,19 @@ pub struct Op {
     pub density: f32,
     pub seed: u32,
     pub mode: Option<String>,
+    /// `arch`: `round` (default) | `pointed` | `stepped` (squarish with chamfered corners). `terrain`: `noise` | `hill` | `plateau` | `crater` | `ridge`.
+    pub style: Option<String>,
+    /// `spire`: edge roughness in blocks (0 = smooth, 1 = rocky, 2 = very jagged); `curve` >1 = concave needle, <1 = bulbous (default 1);
+    /// `leanX`/`leanZ` = total sideways shift of the top.
+    pub jag: f32,
+    pub curve: f32,
+    pub lean_x: i32,
+    pub lean_z: i32,
+    /// `box`/`walls`: random per-column lowering of the top by up to this many blocks (broken wall tops).
+    pub ragged: f32,
+    /// `terrain`: surface layer block (e.g. grass_block) and noise feature size in blocks (default 8). `stairs`: optional fill block under the steps.
+    pub top_block: Option<String>,
+    pub scale: i32,
     pub axis: Option<String>,
     pub facing: Option<String>,
     pub stair_block: Option<String>,
