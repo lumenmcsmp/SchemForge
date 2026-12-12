@@ -84,6 +84,16 @@ pub struct Op {
     /// `rim`: `in`/`out` = direction the stairs rise (default out); `half` = `top`|`bottom` for stairs/slabs. `stairs`: `rail` = flank block on both sides.
     pub half: Option<String>,
     pub rail: Option<String>,
+    /// `tile`: motif name (see `schemforge motifs`) or custom `rows` of text with a `legend` (char → block); `period` = motif size,
+    /// `scale` = cells per motif cell, `gap` = blank cells between tiles, `center` = symmetric about the region centre,
+    /// `flip` = `u`|`v`|`uv` mirrors alternate tiles, `dx`/`dy` shift the pattern, `block3` = accent (`+`) material.
+    pub motif: Option<String>,
+    pub rows: Vec<String>,
+    pub legend: BTreeMap<String, String>,
+    pub gap: i32,
+    pub center: bool,
+    pub flip: Option<String>,
+    pub block3: Option<String>,
     pub axis: Option<String>,
     pub facing: Option<String>,
     pub stair_block: Option<String>,
@@ -137,6 +147,7 @@ fn required(kind: &str) -> &'static [&'static str] {
     match kind {
         "box" | "hollow_box" | "walls" | "pillars" | "line" | "scatter" => &["x1", "y1", "z1", "x2", "y2", "z2"],
         "terrain" => &["x1", "z1", "x2", "z2"],
+        "tile" => &["x1", "y1", "z1", "x2", "y2", "z2"],
         "arch" => &["x1", "y1", "z1", "x2", "z2"],
         "cylinder" | "spire" | "pyramid" => &["x", "y", "z", "radius", "height"],
         "sphere" => &["x", "y", "z", "radius"],

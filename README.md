@@ -100,3 +100,7 @@ For big architecture (temples, plazas, pyramids): `sym` on any op (`x`, `z`, `xz
 `rim` (stair/slab ledges, cornices, coping with correct corner shapes), `stairs` with `rail` flanks (ramps), thick/decked `hollow_box`, thick `walls`, banded pyramids (`pattern: tiers`) and decked hollow pyramids round out the monument toolkit; battlements and pilaster facades are `walls` + `block2` + `pattern` recipes (see the guide).
 
 The visual repair rounds also send a **colour-balance comparison** (share of dark/gray/copper/green… pixels in the reference vs your render) so the model fixes wrong dominant materials. `schemforge inspect build.litematic --vs reference.png` prints the same comparison; `--cut-above N` renders a cutaway to look inside hollow shells.
+
+### Patterns (`tile`)
+
+Repeatable pattern fills for floors and walls: `{"type":"tile","motif":"spiral","period":9,"scale":2,"flip":"u","block":"waxed_cut_copper","block2":"deepslate_tiles",...}`. Built-in motifs: spiral, spiral_round, meander, fret, diamond, chevron, wave, concentric, checker, brick, cross, step (`schemforge motifs` previews them), or your own `rows` + `legend`. Options: `scale`, `gap`, `center`, `flip`, `dx`/`dy`, three materials (`block` lines, `block2` field, `block3` accents).

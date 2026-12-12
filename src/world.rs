@@ -303,6 +303,7 @@ impl World {
         match op.kind.to_ascii_lowercase().as_str() {
             "gable_roof" => return self.gable_roof(plan, op),
             "lean_to_roof" => return self.lean_to_roof(plan, op),
+            "tile" => return self.tile(plan, op),
             _ => {}
         }
         let Some(spec) = op.block.as_deref().and_then(|b| plan.resolve(b)).or_else(|| {
@@ -604,6 +605,100 @@ impl World {
                 for y in self.range(floor, surf) {
                     let layer = if y == surf { top.as_ref().unwrap_or(spec) } else { spec };
                     self.put_spec(x, y, z, layer);
+                }
+            }
+        }
+    }
+
+    /// Repeats a 2D motif over a region: floors (axis y), or walls (axis z / x). The in-plane origin is the region's
+    /// min corner (walls: top-left as seen with u = x or z increasing, v downward). Cells use `block` for `#`,
+    /// `block2` for `.`, `block3` for `+`; custom `rows` + `legend` override the built-in `motif`.
+    fn tile(&mut self, plan: &Plan, op: &Op) {
+        let grid: Vec<Vec<u8>> = if !op.rows.is_empty() {
+            op.rows.iter().map(|r| r.bytes().collect()).collect()
+        } else if let Some(g) = op.motif.as_deref().and_then(|m| crate::motif::make(m, op.period.max(0) as usize)) {
+            g
+        } else {
+            return;
+        };
+        let (mh, mw) = (grid.len() as i32, grid.iter().map(|r| r.len()).max().unwrap_or(0) as i32);
+        if mh == 0 || mw == 0 {
+            return;
+        }
+        // materials per motif char
+        let res = |k: &Option<String>| k.as_deref().and_then(|b| plan.resolve(b));
+        let (m_main, m_field, m_acc) = (res(&op.block), res(&op.block2), res(&op.block3));
+        let mut legend: std::collections::HashMap<u8, Spec> = std::collections::HashMap::new();
+        for (k, v) in &op.legend {
+            if let (Some(c), Some(sp)) = (k.bytes().next(), plan.resolve(v)) {
+                legend.insert(c, sp);
+            }
+        }
+        let custom = !op.rows.is_empty();
+        let pick = |c: u8| -> Option<&Spec> {
+            if let Some(l) = legend.get(&c) {
+                return Some(l);
+            }
+            if custom && !legend.is_empty() {
+                return None;
+            }
+            match c {
+                b'#' => m_main.as_ref(),
+                b'.' => m_field.as_ref(),
+                b'+' => m_acc.as_ref().or(m_main.as_ref()),
+                _ => None,
+            }
+        };
+        let (x0, x1) = minmax(op.x1, op.x2);
+        let (y0, y1) = minmax(op.y1, op.y2);
+        let (z0, z1) = minmax(op.z1, op.z2);
+        let axis = match op.axis.as_deref().map(|a| a.to_ascii_lowercase()) {
+            Some(a) if a == "x" || a == "y" || a == "z" => a,
+            _ => {
+                let ext = [("x", x1 - x0), ("y", y1 - y0), ("z", z1 - z0)];
+                ext.iter().min_by_key(|e| e.1).map(|e| e.0).unwrap_or("y").to_string()
+            }
+        };
+        let sc = op.scale.max(1);
+        let gap = op.gap.max(0);
+        let (tw, th) = (mw * sc + gap, mh * sc + gap);
+        // in-plane extent for centring
+        let (ext_u, _ext_v) = match axis.as_str() {
+            "y" => (x1 - x0 + 1, z1 - z0 + 1),
+            "z" => (x1 - x0 + 1, y1 - y0 + 1),
+            _ => (z1 - z0 + 1, y1 - y0 + 1),
+        };
+        let ext_v = match axis.as_str() {
+            "y" => z1 - z0 + 1,
+            _ => y1 - y0 + 1,
+        };
+        let (cu, cv) = if op.center { (((ext_u - mw * sc) % tw.max(1)) / 2, ((ext_v - mh * sc) % th.max(1)) / 2) } else { (0, 0) };
+        let flip = op.flip.as_deref().unwrap_or("").to_ascii_lowercase();
+        for y in self.range(y0, y1) {
+            for x in self.range(x0, x1) {
+                for z in self.range(z0, z1) {
+                    let (u, v) = match axis.as_str() {
+                        "y" => (x - x0, z - z0),
+                        "z" => (x - x0, y1 - y),
+                        _ => (z - z0, y1 - y),
+                    };
+                    let (u, v) = (u - cu + op.dx, v - cv + op.dy);
+                    let (tx, ty) = (u.div_euclid(tw), v.div_euclid(th));
+                    let (mut iu, mut iv) = (u.rem_euclid(tw), v.rem_euclid(th));
+                    if iu >= mw * sc || iv >= mh * sc {
+                        continue; // inside the gap between tiles
+                    }
+                    if flip.contains('u') && tx.rem_euclid(2) == 1 {
+                        iu = mw * sc - 1 - iu;
+                    }
+                    if flip.contains('v') && ty.rem_euclid(2) == 1 {
+                        iv = mh * sc - 1 - iv;
+                    }
+                    let c = grid[(iv / sc) as usize].get((iu / sc) as usize).copied().unwrap_or(b' ');
+                    if let Some(sp) = pick(c) {
+                        let sp = sp.clone();
+                        self.put_spec(x, y, z, &sp);
+                    }
                 }
             }
         }
@@ -1077,6 +1172,22 @@ mod tests {
         assert!(decked.len() > hollow);
         let banded = compile(r#"{"ops":[{"type":"pyramid","block":"stone","block2":"gold_block","pattern":"tiers","tier":2,"period":2,"x":0,"y":0,"z":0,"radius":12,"radius2":2,"height":13}]}"#).into_grid().unwrap();
         assert!(banded.materials().iter().any(|m| m.0 == "minecraft:gold_block") && banded.materials().iter().any(|m| m.0 == "minecraft:stone"));
+    }
+
+    #[test]
+    fn tile_repeats_motifs_on_floors_and_walls() {
+        let compile = |json: &str| World::compile(&plan(json), Limits::default());
+        // checker floor: exactly half the cells are the main block, half the field block
+        let g = compile(r#"{"ops":[{"type":"tile","motif":"checker","block":"stone","block2":"gold_block","x1":0,"y1":0,"z1":0,"x2":9,"y2":0,"z2":9}]}"#).into_grid().unwrap();
+        let m = g.materials();
+        assert_eq!(m.iter().find(|x| x.0 == "minecraft:stone").unwrap().1, 50);
+        assert_eq!(m.iter().find(|x| x.0 == "minecraft:gold_block").unwrap().1, 50);
+        // wall on the z plane (auto axis): spiral lines only, no field block → fewer blocks than the area
+        let w = compile(r#"{"ops":[{"type":"tile","motif":"spiral","period":9,"block":"deepslate","x1":0,"y1":0,"z1":0,"x2":17,"y2":8,"z2":0}]}"#);
+        assert!(w.len() > 60 && w.len() < 18 * 9);
+        // custom rows + legend + scale + gap
+        let c = compile(r#"{"palette":{"A":"stone","B":"dirt"},"ops":[{"type":"tile","rows":["AB","BA"],"legend":{"A":"A","B":"B"},"scale":2,"gap":1,"x1":0,"y1":0,"z1":0,"x2":6,"y2":0,"z2":6}]}"#);
+        assert_eq!(c.len(), 36, "7x7 minus the gap row and column");
     }
 
     #[test]

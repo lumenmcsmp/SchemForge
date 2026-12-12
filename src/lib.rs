@@ -14,6 +14,7 @@ pub mod image_ref;
 pub mod import;
 pub mod mcp;
 pub mod mix;
+pub mod motif;
 pub mod nbt;
 pub mod plan;
 pub mod plancheck;

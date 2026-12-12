@@ -187,6 +187,8 @@ enum Cmd {
     },
     /// Run as an MCP server over stdio (no API key needed; the host model writes the plan).
     Serve,
+    /// List the built-in `tile` motifs with an ASCII preview of each.
+    Motifs,
     /// Print the plan DSL guide (the system prompt).
     Guide,
 }
@@ -353,6 +355,18 @@ fn main() -> Result<()> {
             let out = png.unwrap_or_else(|| PathBuf::from(format!("{}.png", builder::slug(&name))));
             img.save(&out)?;
             println!("preview → {}", out.display());
+            Ok(())
+        }
+        Cmd::Motifs => {
+            for (name, desc) in schemforge::motif::NAMES {
+                println!("{name} — {desc}");
+                if let Some(g) = schemforge::motif::make(name, 0) {
+                    for row in g {
+                        println!("  {}", row.iter().map(|c| if *c == b'#' { "██" } else if *c == b'+' { "▒▒" } else { "· " }).collect::<String>());
+                    }
+                }
+                println!();
+            }
             Ok(())
         }
         Cmd::View { file, port, no_open } => {
