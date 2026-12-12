@@ -188,7 +188,17 @@ enum Cmd {
     /// Run as an MCP server over stdio (no API key needed; the host model writes the plan).
     Serve,
     /// List the built-in `tile` motifs with an ASCII preview of each.
-    Motifs,
+    Motifs {
+        /// Only motifs for this culture/style (maya, greek, egyptian, japanese, celtic, moorish…).
+        #[arg(long)]
+        culture: Option<String>,
+        /// Print every motif's rows as JSON instead of previews.
+        #[arg(long)]
+        json: bool,
+        /// Write a contact sheet PNG (each motif tiled 4x4).
+        #[arg(long)]
+        sheet: Option<PathBuf>,
+    },
     /// Print the plan DSL guide (the system prompt).
     Guide,
 }
@@ -357,9 +367,47 @@ fn main() -> Result<()> {
             println!("preview → {}", out.display());
             Ok(())
         }
-        Cmd::Motifs => {
-            for (name, desc) in schemforge::motif::NAMES {
-                println!("{name} — {desc}");
+        Cmd::Motifs { culture, json, sheet } => {
+            let names: Vec<&str> = match &culture {
+                Some(c) => schemforge::motif::by_culture(c),
+                None => schemforge::motif::NAMES.iter().map(|n| n.0).collect(),
+            };
+            if json {
+                let m: std::collections::BTreeMap<&str, Vec<String>> = names
+                    .iter()
+                    .filter_map(|n| schemforge::motif::make(n, 0).map(|g| (*n, g.iter().map(|r| String::from_utf8_lossy(r).to_string()).collect())))
+                    .collect();
+                println!("{}", serde_json::to_string(&m)?);
+                return Ok(());
+            }
+            if let Some(path) = sheet {
+                let (cell, reps, cols) = (4u32, 4u32, 6u32);
+                let grids: Vec<_> = names.iter().filter_map(|n| schemforge::motif::make(n, 0)).collect();
+                let tile_px = grids.iter().map(|g| g[0].len().max(g.len()) as u32 * cell * reps).max().unwrap_or(64) + 12;
+                let rows = (grids.len() as u32 + cols - 1) / cols;
+                let mut img = image::RgbImage::from_pixel(cols * tile_px, rows * tile_px, image::Rgb([20, 20, 24]));
+                for (i, g) in grids.iter().enumerate() {
+                    let (ox, oy) = ((i as u32 % cols) * tile_px + 6, (i as u32 / cols) * tile_px + 6);
+                    let (h, w) = (g.len() as u32, g[0].len() as u32);
+                    for y in 0..h * reps {
+                        for x in 0..w * reps {
+                            let c = g[(y % h) as usize][(x % w) as usize];
+                            let col = match c { b'#' => [200, 110, 70], b'+' => [90, 170, 150], _ => [58, 58, 64] };
+                            for py in 0..cell {
+                                for px in 0..cell {
+                                    img.put_pixel(ox + x * cell + px, oy + y * cell + py, image::Rgb(col));
+                                }
+                            }
+                        }
+                    }
+                }
+                img.save(&path)?;
+                println!("sheet → {} (row-major: {})", path.display(), names.join(", "));
+                return Ok(());
+            }
+            for n in names {
+                let (name, cult, desc) = schemforge::motif::NAMES.iter().find(|x| x.0 == n).unwrap();
+                println!("{name} [{cult}] — {desc}");
                 if let Some(g) = schemforge::motif::make(name, 0) {
                     for row in g {
                         println!("  {}", row.iter().map(|c| if *c == b'#' { "██" } else if *c == b'+' { "▒▒" } else { "· " }).collect::<String>());
